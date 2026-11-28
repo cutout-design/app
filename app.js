@@ -15,6 +15,7 @@
   const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const IS_MAC = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '');
+  document.documentElement.classList.toggle('mac', IS_MAC); // dialog button order (styles.css .actions)
   /** Shortcut labels are written Windows-style ("Ctrl+Shift+S"); on a Mac show them the Mac way ("⇧⌘S"). */
   const MAC_KEYS = { Backspace: '⌫', Delete: '⌦', Enter: '↩', Escape: '⎋' };
   function fmtKeys(text) {
@@ -225,6 +226,15 @@
     onMenuCommand(cb) { if (Native && Native.onMenuCommand) Native.onMenuCommand(cb); },
     /** Desktop app: drag a PNG out as a real file. Call from dragstart with bytes prepared earlier. */
     startDragOut(name, pngBytes) { if (Native) Native.startDrag(name, pngBytes); },
+    /** Installed desktop app: updates from GitHub Releases (see main.js). The browser version is
+     *  always the latest, so it has none. → Promise<boolean> */
+    updateSupported: Native && Native.updateSupported ? Native.updateSupported().catch(() => false) : Promise.resolve(false),
+    checkForUpdates() { return Native.checkForUpdates(); },
+    onUpdate(cb) { if (Native && Native.onUpdate) Native.onUpdate(cb); },
+    downloadUpdate() { return Native.downloadUpdate(); },
+    skipUpdate() { Native.skipUpdate(); },
+    restartToUpdate() { Native.restartToUpdate(); },
+    onUpdateProgress(cb) { if (Native && Native.onUpdateProgress) Native.onUpdateProgress(cb); },
   };
   const mimeFor = name => (/\.jpe?g$/i.test(name) ? 'image/jpeg' : 'image/png');
 
@@ -916,7 +926,16 @@
   /** Returns the SVG markup if the text is a whole SVG document (e.g. Figma's Copy as SVG). */
   function extractSvg(text) {
     const t = (text || '').trim();
-    return /^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(t) && /<\/svg>$/i.test(t) ? t : null;
+    if (!/<\/svg>$/i.test(t)) return null;
+    // Skip an XML declaration and any comments before the <svg> tag. Done step by step: a single
+    // regular expression with a repeated comment group can take very long on crafted text.
+    let s = t.replace(/^<\?xml[^>]*>\s*/i, '');
+    while (s.startsWith('<!--')) {
+      const end = s.indexOf('-->', 4);
+      if (end < 0) return null;
+      s = s.slice(end + 3).trimStart();
+    }
+    return /^<svg[\s>]/i.test(s) ? t : null;
   }
   /** A normal Ctrl+C in Figma: Figma's own data, encoded inside HTML. */
   const isFigmaCopy = html => /\((figmeta|figma)\)|data-buffer=/.test(html || '');
@@ -955,18 +974,27 @@
     toast(`Pasted ${result.canvas.width} × ${result.canvas.height}`);
   }
   /** Renders SVG markup into a canvas at the chosen scale (vector, so 2× / 3× stay sharp). */
+  // The markup is never parsed into a document here: the sizes come straight from the <svg> tag, and
+  // the browser's image loader draws it, which never runs scripts or loads anything else.
   async function svgToCanvas(svg, scale) {
-    const doc = new DOMParser().parseFromString(svg, 'image/svg+xml'), root = doc.documentElement;
-    if (root.nodeName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) throw new Error('Not valid SVG');
-    if (!root.getAttribute('xmlns')) root.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-    const vb = (root.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
+    // Entity declarations can expand into huge text (a "billion laughs" file). Real SVGs from
+    // Figma, design tools and icon sets don't use them, so refuse.
+    if (/<!ENTITY/i.test(svg)) throw new Error('SVG with entities');
+    const m = /<svg\b[^>]*>/i.exec(svg);
+    if (!m) throw new Error('Not valid SVG');
+    let tag = m[0];
+    const attr = name => { const a = new RegExp(`\\s${name}\\s*=\\s*(["'])(.*?)\\1`, 'i').exec(tag); return a ? a[2] : null; };
+    const vb = (attr('viewBox') || '').trim().split(/[\s,]+/).map(Number);
     const px = v => (/^\s*[\d.]+(px)?\s*$/.test(v || '') ? parseFloat(v) : NaN); // ignore %, em…
-    let w = px(root.getAttribute('width')), h = px(root.getAttribute('height'));
+    let w = px(attr('width')), h = px(attr('height'));
     if (Number.isNaN(w)) w = vb.length === 4 ? vb[2] : 300;
     if (Number.isNaN(h)) h = vb.length === 4 ? vb[3] : 150;
-    root.setAttribute('width', w);
-    root.setAttribute('height', h);
-    const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(doc)], { type: 'image/svg+xml' }));
+    // Give the tag a namespace (needed to load as an image) and the exact width and height.
+    tag = tag.replace(/\s(width|height)\s*=\s*(["']).*?\2/gi, '');
+    if (!/\sxmlns\s*=/i.test(tag)) tag = tag.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    tag = tag.replace(/^<svg\b/i, `<svg width="${w}" height="${h}"`);
+    const markup = svg.slice(0, m.index) + tag + svg.slice(m.index + m[0].length);
+    const url = URL.createObjectURL(new Blob([markup], { type: 'image/svg+xml' }));
     try {
       const img = new Image();
       img.src = url;
@@ -2124,7 +2152,7 @@
   function readColors() {
     const cs = getComputedStyle(document.documentElement);
     const v = n => cs.getPropertyValue(n).trim();
-    colors = { stage: v('--stage'), dim: v('--stage-dim'), edge: v('--artboard-edge'), accent: v('--accent'), grid: v('--grid'), ca: v('--checker-a'), cb: v('--checker-b'), muted: v('--muted') };
+    colors = { stage: v('--stage'), dim: v('--stage-dim'), edge: v('--artboard-edge'), accent: v('--accent-line'), grid: v('--grid'), ca: v('--checker-a'), cb: v('--checker-b'), muted: v('--muted') };
     const sz = Math.round(8 * dpr), p = makeCanvas(sz * 2, sz * 2), g = p.getContext('2d');
     g.fillStyle = colors.ca; g.fillRect(0, 0, sz * 2, sz * 2);
     g.fillStyle = colors.cb; g.fillRect(sz, 0, sz, sz); g.fillRect(0, sz, sz, sz);
@@ -2397,7 +2425,7 @@
       const r = drag.kind === 'marquee' ? marqueeRect(drag) : dragRect(drag);
       const x = X(r.x), y = Y(r.y), w = X(r.x + r.w) - x, h = Y(r.y + r.h) - y;
       if (drag.kind === 'rubber') {
-        g.fillStyle = 'rgba(13,153,255,0.08)';
+        g.fillStyle = 'rgba(0,115,231,0.08)';
         g.fillRect(x, y, w, h);
         g.strokeStyle = colors.accent;
         g.lineWidth = lw;
@@ -2428,7 +2456,7 @@
       const r = drag.dist * dpr;
       g.lineWidth = lw;
       g.strokeStyle = colors.accent;
-      g.fillStyle = 'rgba(13,153,255,0.06)';
+      g.fillStyle = 'rgba(0,115,231,0.06)';
       g.beginPath();
       g.arc(drag.sp.x, drag.sp.y, r, 0, Math.PI * 2);
       g.fill();
@@ -2819,12 +2847,74 @@
       { label: 'System', checked: t === 'system', run: () => setTheme('system') },
       { label: 'Light', checked: t === 'light', run: () => setTheme('light') },
       { label: 'Dark', checked: t === 'dark', run: () => setTheme('dark') },
-      // On the Mac app, About is in the menu bar (Cutout → About Cutout)
-      ...(IS_MAC && Platform.isNative ? [] : ['-', { label: 'About Cutout', run: openAbout }]),
+      // On the Mac app, About and Check for Updates are in the menu bar (Cutout → About Cutout)
+      ...(IS_MAC && Platform.isNative ? [] : ['-',
+        ...(updatesOn ? [{ label: 'Check for Updates', run: checkUpdates }] : []),
+        { label: 'About Cutout', run: openAbout }]),
     ], r.left, r.bottom + 4, kb);
   });
 
-  /** About: the icon, the name and the version (as on the Mac's About window). */
+  /* Updates (installed desktop app). main.js checks GitHub once a day and sends what it finds here;
+   * Check for Updates asks right away. Dialogs wait while another dialog is open or a drag runs. */
+  let updatesOn = false, offered = null; // offered: the version in the open Update dialog
+  Platform.updateSupported.then(on => { updatesOn = !!on; });
+  function whenFree(fn) {
+    if (!document.querySelector('dialog[open]') && !drag) { fn(); return; }
+    setTimeout(() => whenFree(fn), 1000);
+  }
+  function showUpdate(r) {
+    $('#toast').classList.remove('show');
+    if (r.status === 'ready') {
+      $('#updReadyTitle').textContent = `Cutout ${r.version} is ready`;
+      $('#dlgUpdateReady').returnValue = '';
+      $('#dlgUpdateReady').showModal();
+    } else {
+      $('#updTitle').textContent = `Cutout ${r.version} is available`;
+      $('#updNote').textContent = `You have ${r.current}`;
+      offered = r.version;
+      $('#dlgUpdate').returnValue = '';
+      $('#dlgUpdate').showModal();
+    }
+  }
+  async function checkUpdates() {
+    if (checkUpdates.busy) return;
+    checkUpdates.busy = true;
+    toast('Checking for updates…');
+    try {
+      const r = await Platform.checkForUpdates();
+      if (r.status === 'current') toast('Cutout is up to date');
+      else if (r.status === 'available' || r.status === 'ready') whenFree(() => showUpdate(r));
+      else toast('Couldn’t check for updates');
+    } catch (_) { toast('Couldn’t check for updates'); }
+    finally { checkUpdates.busy = false; }
+  }
+  Platform.onUpdate(r => whenFree(() => showUpdate(r)));
+  // Download progress: the toast stays up while the download runs (read out once, at the start)
+  Platform.onUpdateProgress(pct => {
+    if (!offered) return;
+    const t = $('#toast');
+    t.textContent = `Downloading Cutout ${offered} (${pct}%)`;
+    t.classList.add('show');
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => t.classList.remove('show'), 4000);
+  });
+  $('#dlgUpdate').addEventListener('close', async e => {
+    const choice = e.currentTarget.returnValue;
+    if (choice === 'skip') { Platform.skipUpdate(); return; }
+    if (choice !== 'download') return; // Later
+    toast(`Downloading Cutout ${offered}`);
+    const r = await Platform.downloadUpdate().catch(() => ({ status: 'error' }));
+    if (r.status === 'ready') whenFree(() => showUpdate(r));
+    else if (r.status === 'move') toast('To update, move Cutout to the Applications folder');
+    else toast('Couldn’t download the update');
+  });
+  $('#dlgUpdateReady').addEventListener('close', e => {
+    if (e.currentTarget.returnValue === 'restart') Platform.restartToUpdate();
+  });
+
+  /** About: the icon, the name, the version, then User Guide and Privacy Policy links (app stores
+   *  ask for a privacy link in the app). The Mac app uses the system's About window instead, so it has both
+   *  in its Help menu. */
   async function openAbout() {
     const v = await Platform.version();
     $('#aboutVersion').textContent = v ? `Version ${v}` : 'Web version';
@@ -3065,7 +3155,8 @@
     requestRender();
   }
 
-  vc.addEventListener('pointermove', e => {
+  vc.addEventListener('pointermove', e => { onPointerMove(e); autoScrollWatch(e); });
+  function onPointerMove(e) {
     const p = screenPt(e), d = toDoc(p), px = pixel(d);
     lastMouse = p;
     updateStatus(px);
@@ -3265,7 +3356,75 @@
         break;
       }
     }
-  });
+  }
+
+  /* ---------- auto-scroll: a marquee, a layer move or a rubber band dragged to the edge of the view
+   * pans it that way (Fireworks, Figma), faster the further past the edge, and keeps extending the
+   * drag while the pointer is held still. Starts once the pointer has moved a little since it went
+   * down (a click near the edge doesn't scroll), stops when the drag ends or is cancelled (Esc), and
+   * stops on a side once the artboard's edge there is well inside the view: selections are clipped
+   * to the artboard, so scrolling further would add nothing. */
+  const AUTO_SCROLL_KINDS = new Set(['marquee', 'move', 'rubber']);
+  // Speeds in CSS px per frame (at 60 fps). Inside the edge it works like Figma (measured: from 0 at
+  // 15 px inside to 600 px/s at the edge); past the edge it keeps speeding up, to 4x that 40 px out
+  // (Cutout's big images at 100%). Full speed so close to the edge keeps the narrow side (toolbar,
+  // then the screen's edge) as fast as the side with the Layers panel.
+  const AUTO_EDGE = 15;   // the zone inside the view's edge that starts scrolling
+  const AUTO_AT_EDGE = 10; // speed with the pointer right at the edge (Figma's only speed)
+  const AUTO_MAX = 40;    // the fastest it goes, from AUTO_PAST past the edge
+  const AUTO_PAST = 40;
+  const AUTO_MARGIN = 48; // CSS px: how far into the view the artboard's edge may come
+  let downPt = null;      // where the pointer went down (screen px), to tell a click from a drag
+  let auto = null;        // { drag, ev, t } while the loop runs
+  vc.addEventListener('pointerdown', e => { downPt = screenPt(e); }, true);
+  /** Pan speed on one axis, in CSS px per frame: < 0 toward the start, > 0 toward the end, 0 = none. */
+  function edgeSpeed(pos, size) {
+    const past = Math.max(-pos, pos - size); // how far past the nearer edge (< 0: inside)
+    if (past <= -AUTO_EDGE) return 0;
+    const v = past <= 0 ? AUTO_AT_EDGE * (past + AUTO_EDGE) / AUTO_EDGE : AUTO_AT_EDGE + (AUTO_MAX - AUTO_AT_EDGE) * Math.min(1, past / AUTO_PAST);
+    return pos < size / 2 ? -v : v;
+  }
+  function autoScrollSpeed(ev) {
+    const r = vc.getBoundingClientRect();
+    let vx = edgeSpeed(ev.clientX - r.left, r.width), vy = edgeSpeed(ev.clientY - r.top, r.height);
+    // Stop on a side once the artboard's edge there is AUTO_MARGIN inside the view
+    const a = artboardScreenRect(), m = AUTO_MARGIN * dpr;
+    if (vx < 0 && a.x >= m) vx = 0;
+    if (vx > 0 && a.x + a.w <= vc.width - m) vx = 0;
+    if (vy < 0 && a.y >= m) vy = 0;
+    if (vy > 0 && a.y + a.h <= vc.height - m) vy = 0;
+    return { vx, vy };
+  }
+  function autoScrollWatch(e) {
+    if (!drag || !AUTO_SCROLL_KINDS.has(drag.kind)) return;
+    if (!drag.autoArmed) {
+      const p = screenPt(e);
+      if (!downPt || Math.hypot(p.x - downPt.x, p.y - downPt.y) < 4 * dpr) return;
+      drag.autoArmed = true;
+    }
+    // What the loop replays each frame: the pointer position and modifier keys
+    const ev = { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, pointerType: 'auto', buttons: 1 };
+    if (auto && auto.drag === drag) { auto.ev = ev; return; }
+    const { vx, vy } = autoScrollSpeed(ev);
+    if (!vx && !vy) return;
+    auto = { drag, ev, t: performance.now() };
+    requestAnimationFrame(autoScrollFrame);
+  }
+  function autoScrollFrame(now) {
+    if (!auto || auto.drag !== drag) { auto = null; return; } // drag ended, cancelled or replaced
+    const { vx, vy } = autoScrollSpeed(auto.ev);
+    if (!vx && !vy) { auto = null; return; } // pointer back inside, or the artboard's edge reached
+    const k = Math.min(4, Math.max(0, (now - auto.t) / (1000 / 60))); // frames' worth of time since the last step
+    auto.t = now;
+    if (k > 0) {
+      userView();
+      view.ox -= vx * k * dpr;
+      view.oy -= vy * k * dpr;
+      onPointerMove(auto.ev); // the drag follows: same pointer, new spot in the document
+      requestRender();
+    }
+    requestAnimationFrame(autoScrollFrame);
+  }
 
   function endDrag() {
     if (!drag) return;
@@ -4221,6 +4380,7 @@
   // the same shortcut as the keyboard. Cut / Copy / Paste use the system's own commands, which
   // fire the cut / copy / paste events below.
   Platform.onMenuCommand(cmd => {
+    if (cmd === 'checkUpdates') { checkUpdates(); return; } // Cutout → Check for Updates
     if (isTyping(document.activeElement)) { document.execCommand(cmd); return; }
     const keys = { undo: ['z', false], redo: ['z', true], selectAll: ['a', false] }[cmd];
     if (keys) document.body.dispatchEvent(new KeyboardEvent('keydown', { key: keys[0], code: 'Key' + keys[0].toUpperCase(), metaKey: true, shiftKey: keys[1], bubbles: true, cancelable: true }));
@@ -4234,5 +4394,5 @@
   }
 
   // Handy for debugging from the console.
-  window.Cutout = { state, view, render, undo, redo, addImageLayer, makeCanvas, ctx2d, changed, setTool, historyBytes, compactHistory, isDirty: () => dirty };
+  window.Cutout = { state, view, render, autoScrolling: () => !!auto, undo, redo, addImageLayer, makeCanvas, ctx2d, changed, setTool, historyBytes, compactHistory, isDirty: () => dirty };
 })();
