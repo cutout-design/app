@@ -29,97 +29,36 @@
   }
 
   /* ======================================================================
-   * Canvas helpers
+   * Pixel core (cutout/pixels.js, shared with anything else that edits pixels the Cutout way)
    * ==================================================================== */
-  function makeCanvas(w, h) {
-    const c = document.createElement('canvas');
-    c.width = Math.max(1, Math.round(w));
-    c.height = Math.max(1, Math.round(h));
-    return c;
-  }
-  function ctx2d(c) { return c.getContext('2d', { willReadFrequently: true }); }
-  function cloneCanvas(src) { const c = makeCanvas(src.width, src.height); ctx2d(c).drawImage(src, 0, 0); return c; }
-  function getData(c) { return ctx2d(c).getImageData(0, 0, c.width, c.height); }
-  /** Pixels of a layer canvas for reading only, kept for the last canvas asked about: repeat wand
-   *  clicks on a big image don't read it again. (Layer canvases are never changed once made; an
-   *  eraser stroke paints into a fresh copy, which isn't read until the stroke ends.) */
-  let pixelsCache = null;
-  function pixelsOf(c) {
-    if (!pixelsCache || pixelsCache.canvas !== c) pixelsCache = { canvas: c, data: getData(c).data };
-    return pixelsCache.data;
-  }
-  function canvasToBlob(c, type = 'image/png', q) {
-    return new Promise((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('Could not encode image'))), type, q));
-  }
-  function opaqueBounds(c) {
-    const w = c.width, h = c.height, d = getData(c).data;
-    let minX = w, minY = h, maxX = -1, maxY = -1;
-    for (let y = 0; y < h; y++) {
-      let row = y * w * 4 + 3;
-      for (let x = 0; x < w; x++, row += 4) {
-        if (d[row] !== 0) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        }
-      }
-    }
-    return maxX < 0 ? null : { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
-  }
-  /** Crops a canvas to its non-transparent pixels. Returns null if fully transparent. */
-  function trimmed(c) {
-    const b = opaqueBounds(c);
-    if (!b) return null;
-    if (b.x === 0 && b.y === 0 && b.w === c.width && b.h === c.height) return { canvas: c, dx: 0, dy: 0 };
-    const n = makeCanvas(b.w, b.h);
-    ctx2d(n).drawImage(c, -b.x, -b.y);
-    return { canvas: n, dx: b.x, dy: b.y };
-  }
-  async function blobToCanvas(blob) {
-    try {
-      const bmp = await createImageBitmap(blob);
-      const c = makeCanvas(bmp.width, bmp.height);
-      ctx2d(c).drawImage(bmp, 0, 0);
-      if (bmp.close) bmp.close();
-      return c;
-    } catch (_) {
-      const url = URL.createObjectURL(blob);
-      try {
-        const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
-        const c = makeCanvas(img.naturalWidth || 300, img.naturalHeight || 150);
-        ctx2d(c).drawImage(img, 0, 0, c.width, c.height);
-        return c;
-      } finally { URL.revokeObjectURL(url); }
-    }
-  }
-  function hexToRgb(hex) {
-    const n = parseInt(hex.slice(1), 16);
-    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-  }
-  const toHex = (r, g, b) => '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
-
-  /* ======================================================================
-   * Rect helpers
-   * ==================================================================== */
-  function rectIntersect(a, b) {
-    const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y);
-    const r = Math.min(a.x + a.w, b.x + b.w), bt = Math.min(a.y + a.h, b.y + b.h);
-    return r > x && bt > y ? { x, y, w: r - x, h: bt - y } : null;
-  }
-  function rectUnion(a, b) {
-    if (!a) return b; if (!b) return a;
-    const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
-    return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
-  }
-  const layerRect = l => ({ x: l.x, y: l.y, w: l.canvas.width, h: l.canvas.height });
-  const containsPt = (r, x, y) => x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
+  const {
+    makeCanvas, ctx2d, cloneCanvas, getData, pixelsOf, releasePixels, canvasToBlob, opaqueBounds, trimmed,
+    blobToCanvas, resample, toHex, paintRgb,
+    canP3, setColorSpace, colorSpace, spaceOf, hasWideColors,
+    rectIntersect, rectUnion, imageRect: layerRect, containsPt, expandRect,
+    selFromRect, selNormalize, selAt, selClipTo, selCombine, selNudgeEdge, selInvert, selectionPath, selOutline,
+    matchMaskData,
+    applyMask, extractPixels, clearPixels, paintMask, paintWhere,
+    smartFillRegion, runPatchFill, imageData,
+  } = window.CutoutPixels;
 
   /* ======================================================================
    * Platform (file + clipboard I/O)
    * ==================================================================== */
   /** Set by the Electron preload (desktop/preload.js); undefined in a browser. */
   const Native = window.cutoutNative || null;
+  /** Set by a host page before app.js loads when Cutout runs inside another app (the Figma plugin);
+   *  absent in the desktop app and the browser. It supplies prefs, theme, done and cancel. */
+  const Host = window.cutoutHost || null;
+  /** Features a host switches off (Host.off): 'saveFile' (Save as, Save … as), 'theme' (the theme
+   *  menu), 'appMenu' (the Cutout menu), 'clipboard' (the system clipboard: copies stay inside Cutout),
+   *  'figmaPaste' (decoding a Figma copy, which needs figma.js and the network), 'new' (New starts an
+   *  empty document; a host opens one itself), 'dragOut' (dragging a layer out as a file). */
+  const can = f => !Host || !(Host.off || []).includes(f);
+  /** Shortcuts the host app keeps for itself (Host.takenKeys, e.g. Figma's Ctrl+1): never shown in
+   *  menus or tooltips, since pressing them does something in the host instead. */
+  const TAKEN_KEYS = new Set(Host && Host.takenKeys || []);
+  const shownKey = k => k && !TAKEN_KEYS.has(k) ? k : null;
   const Platform = {
     /** True in the desktop app (Electron). */
     isNative: !!Native,
@@ -249,18 +188,22 @@
     active: null,        // the layer pixel tools act on
     sel: null,           // pixel selection
     tool: 'pointer',
-    opts: { theme: 'system', eraserSize: 20, selMode: 'replace', mqStyle: 'normal', mqW: 1200, mqH: 630, lockRatio: true, abLockCanvas: false, wandTol: 32, wandContig: true, defringe: 2, fillTol: 32, fillContig: true, fillWith: 'color', bucketFill: 'color', color: '#ff3b30', jpegQ: 90 },
+    opts: { theme: 'system', eraserSize: 20, selMode: 'replace', mqStyle: 'normal', mqW: 1200, mqH: 630, lockRatio: true, abLockCanvas: false, wandTol: 32, wandContig: true, defringe: 2, fillTol: 32, fillContig: true, fillWith: 'color', bucketFill: 'color', color: '#ff3b30', jpegQ: 90, outSpace: 'srgb' },
   };
-  try { Object.assign(state.opts, JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch (_) { /* ignore */ }
+  try { Object.assign(state.opts, Host ? Host.prefs || {} : JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch (_) { /* ignore */ }
   delete state.opts.pasteHalf; // retired setting (an early name for the half-size paste option)
   delete state.opts.svgScale;  // retired: SVG now always renders at 1×
   // Fill with: 'color' or 'smart' (the selection's Fill, and the Paint bucket's own setting)
   for (const k of ['fillWith', 'bucketFill']) if (state.opts[k] !== 'smart') state.opts[k] = 'color';
   delete state.opts.halfPaste; // retired "Paste images at: Half size": Figma copies now paste at 1× directly
-  function savePrefs() { try { localStorage.setItem(PREFS_KEY, JSON.stringify(state.opts)); } catch (_) { /* ignore */ } }
+  if (state.opts.outSpace !== 'display-p3') state.opts.outSpace = 'srgb'; // color profile of what goes out (Copy, Save, drag-out)
+  function savePrefs() {
+    try { if (Host) Host.savePrefs({ ...state.opts }); else localStorage.setItem(PREFS_KEY, JSON.stringify(state.opts)); } catch (_) { /* ignore */ }
+  }
 
   let nextId = 1;
   let internalClip = null; // { canvas, x, y } – remembers where a copy came from
+  let internalFresh = false; // without the system clipboard: a copy made since the window last lost focus
   const view = { s: 1, ox: 0, oy: 0 }; // device px per doc px, offset in device px
   let dpr = window.devicePixelRatio || 1;
 
@@ -317,7 +260,7 @@
   /** Full canvas for a record, rebuilding it from its patch chain if needed. */
   function resolveImage(r) {
     if (r.canvas) return r.canvas;
-    const base = resolveImage(r.base), c = makeCanvas(r.w, r.h), g = ctx2d(c);
+    const base = resolveImage(r.base), c = makeCanvas(r.w, r.h, r.space), g = ctx2d(c);
     g.drawImage(base, r.dx, r.dy);
     if (r.patch) {
       g.clearRect(r.px, r.py, r.patch.width, r.patch.height);
@@ -330,8 +273,8 @@
   }
   /** Shrinks a full record (at x, y) to a patch against the canvas that replaced it (at nx, ny). */
   function compactRecord(r, x, y, next, nx, ny) {
-    const old = r.canvas, w = old.width, h = old.height, dx = nx - x, dy = ny - y;
-    const tmp = makeCanvas(w, h);
+    const old = r.canvas, w = old.width, h = old.height, dx = nx - x, dy = ny - y, space = spaceOf(old);
+    const tmp = makeCanvas(w, h, space); // the same space as the old canvas, so equal pixels compare equal
     ctx2d(tmp).drawImage(next, dx, dy);
     const a = new Uint32Array(getData(old).data.buffer), b = new Uint32Array(getData(tmp).data.buffer);
     let minX = w, minY = h, maxX = -1, maxY = -1;
@@ -347,7 +290,7 @@
       }
     }
     r.base = recordOf(next);
-    r.w = w; r.h = h; r.dx = dx; r.dy = dy; r.px = minX; r.py = minY;
+    r.w = w; r.h = h; r.dx = dx; r.dy = dy; r.px = minX; r.py = minY; r.space = space;
     r.patch = maxX < 0 ? null : ctx2d(old).getImageData(minX, minY, maxX - minX + 1, maxY - minY + 1);
     r.canvas = null;
     recOf.delete(old);
@@ -364,7 +307,7 @@
     if (!top) return;
     const live = liveCanvases(), keep = new Set();
     // Pixels kept for repeat wand clicks: let them go once their layer is gone or edited.
-    if (pixelsCache && !live.has(pixelsCache.canvas)) pixelsCache = null;
+    releasePixels(live);
     if (lastWand && !live.has(lastWand.canvas)) lastWand = null;
     for (const s of redoStack) for (const l of s.layers) if (l.canvas.canvas) keep.add(l.canvas.canvas);
     for (const l of top.layers) {
@@ -407,6 +350,7 @@
       active: state.active,
       sel: state.sel,
       view: { s: view.s, ox: view.ox, oy: view.oy, fit: viewFit && { ...viewFit } },
+      space: colorSpace(),
     };
   }
   function restore(s) {
@@ -419,6 +363,7 @@
       else { viewFit = null; view.s = s.view.s; view.ox = s.view.ox; view.oy = s.view.oy; }
     }
     state.artboard = { ...s.artboard };
+    if (!Host) useSpace(s.space || 'srgb'); // (a host sets the space itself)
     state.layers = s.layers.map(l => ({ ...l, canvas: resolveImage(l.canvas) }));
     state.selected = new Set(s.selected);
     state.active = s.active;
@@ -453,55 +398,10 @@
   /* ======================================================================
    * Selection masks
    * ==================================================================== */
-  function selFromRect(r) { return { x: r.x, y: r.y, w: r.w, h: r.h, mask: new Uint8Array(r.w * r.h).fill(1) }; }
-  /** Shrinks the mask's box to its content; null if empty. */
-  function selNormalize(s) {
-    if (!s) return null;
-    const { w, h, mask } = s;
-    let minX = w, minY = h, maxX = -1, maxY = -1;
-    for (let y = 0; y < h; y++) {
-      const row = y * w;
-      for (let x = 0; x < w; x++) {
-        if (mask[row + x]) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        }
-      }
-    }
-    if (maxX < 0) return null;
-    if (minX === 0 && minY === 0 && maxX === w - 1 && maxY === h - 1) return s;
-    const nw = maxX - minX + 1, nh = maxY - minY + 1, m = new Uint8Array(nw * nh);
-    for (let y = 0; y < nh; y++) {
-      const src = (y + minY) * w + minX;
-      m.set(mask.subarray(src, src + nw), y * nw);
-    }
-    return { x: s.x + minX, y: s.y + minY, w: nw, h: nh, mask: m, matte: s.matte };
-  }
-  function selAt(s, x, y) {
-    if (!s) return false;
-    const lx = x - s.x, ly = y - s.y;
-    return lx >= 0 && ly >= 0 && lx < s.w && ly < s.h && s.mask[ly * s.w + lx] === 1;
-  }
-  function blitMask(s, u, m) {
-    for (let y = 0; y < s.h; y++) {
-      const dst = (y + s.y - u.y) * u.w + (s.x - u.x), src = y * s.w;
-      for (let x = 0; x < s.w; x++) if (s.mask[src + x]) m[dst + x] = 1;
-    }
-  }
   /** The selection limited to the artboard; null if nothing is left. New selections are clipped
    *  like this (marquee, wand, grow, invert), as in Fireworks. Moving a selection with the arrow
    *  keys keeps its shape; commands then use only the part inside the artboard (selToUse). */
-  function selClip(s) {
-    if (!s) return null;
-    const r = rectIntersect(s, { x: 0, y: 0, w: state.artboard.w, h: state.artboard.h });
-    if (!r) return null;
-    if (r.x === s.x && r.y === s.y && r.w === s.w && r.h === s.h) return s;
-    const mask = new Uint8Array(r.w * r.h);
-    for (let y = 0; y < r.h; y++) { const o = (r.y - s.y + y) * s.w + (r.x - s.x); mask.set(s.mask.subarray(o, o + r.w), y * r.w); }
-    return selNormalize({ ...s, ...r, mask });
-  }
+  function selClip(s) { return selClipTo(s, { x: 0, y: 0, w: state.artboard.w, h: state.artboard.h }); }
   /** The selection a command acts on: the part inside the artboard (says so if there's none). */
   function selToUse() {
     if (!state.sel) return null;
@@ -509,173 +409,13 @@
     if (!s) toast('Selection is outside the artboard');
     return s;
   }
-  function selCombine(a, b, mode) {
-    if (mode === 'replace') return selNormalize(b);
-    if (!b) return a;
-    if (!a) return mode === 'add' ? selNormalize(b) : null;
-    if (mode === 'add') {
-      const u = rectUnion(a, b), m = new Uint8Array(u.w * u.h);
-      blitMask(a, u, m);
-      blitMask(b, u, m);
-      return selNormalize({ ...u, mask: m, matte: a.matte || b.matte });
-    }
-    const r = rectIntersect(a, b);
-    if (!r) return a;
-    const m = a.mask.slice();
-    for (let y = r.y; y < r.y + r.h; y++) {
-      for (let x = r.x; x < r.x + r.w; x++) {
-        if (b.mask[(y - b.y) * b.w + (x - b.x)]) m[(y - a.y) * a.w + (x - a.x)] = 0;
-      }
-    }
-    return selNormalize({ x: a.x, y: a.y, w: a.w, h: a.h, mask: m, matte: a.matte });
-  }
-  /** Grow (or shrink) a selection by 1 px on one side only, for any shape.
-   *  (dx, dy) is the direction: grow pushes edges facing that way out; shrink pulls them in. */
-  function selNudgeEdge(s, dx, dy, grow) {
-    const box = grow
-      ? { x: s.x + Math.min(0, dx), y: s.y + Math.min(0, dy), w: s.w + Math.abs(dx), h: s.h + Math.abs(dy) }
-      : { x: s.x, y: s.y, w: s.w, h: s.h };
-    const m = new Uint8Array(box.w * box.h);
-    for (let y = 0; y < box.h; y++) {
-      for (let x = 0; x < box.w; x++) {
-        const X = box.x + x, Y = box.y + y;
-        const on = grow
-          ? selAt(s, X, Y) || selAt(s, X - dx, Y - dy) // a selected neighbour behind me pulls me in
-          : selAt(s, X, Y) && selAt(s, X + dx, Y + dy); // drop pixels whose neighbour on that side isn't selected
-        if (on) m[y * box.w + x] = 1;
-      }
-    }
-    return selNormalize({ ...box, mask: m, matte: s.matte });
-  }
-  function selInvert(s, bounds) {
-    const m = new Uint8Array(bounds.w * bounds.h).fill(1);
-    if (s) {
-      const r = rectIntersect(s, bounds);
-      if (r) {
-        for (let y = r.y; y < r.y + r.h; y++) {
-          for (let x = r.x; x < r.x + r.w; x++) {
-            if (s.mask[(y - s.y) * s.w + (x - s.x)]) m[(y - bounds.y) * bounds.w + (x - bounds.x)] = 0;
-          }
-        }
-      }
-    }
-    // Inverting a "background" selection gives a "subject" selection with the same matte color.
-    const matte = s && s.matte ? { color: s.matte.color, inside: !s.matte.inside } : undefined;
-    return selNormalize({ ...bounds, mask: m, matte });
-  }
 
-  /* ======================================================================
-   * Edge cleanup (defringe)
-   *
-   * Anti-aliased edges contain pixels that are a blend of the subject and the
-   * background. After the background is removed they show up as a light/dark
-   * halo. For pixels within R px of the removed background, we take the color
-   * of the nearest "solid" subject pixel (F) and work out how much of the pixel
-   * is subject vs background (B):  C ≈ a·F + (1−a)·B.  The pixel becomes F at
-   * alpha a. Pixels that aren't on the B–F line (real edge detail) are left alone.
-   * ==================================================================== */
-  const DEFRINGE_RESIDUAL = 32; // max color distance from the B–F blend line
-  /** d: RGBA for a rw×rh rect. matte: 1 where the removed background is. B: [r,g,b]. */
-  function defringe(d, rw, rh, matte, B, R) {
-    if (R <= 0) return;
-    const n = rw * rh, dist = new Uint8Array(n).fill(255), q = new Int32Array(n);
-    let qh = 0, qt = 0;
-    for (let i = 0; i < n; i++) if (matte[i]) { dist[i] = 0; q[qt++] = i; }
-    if (!qt) return;
-    // 1) distance (in px, 8-connected) from the matte, up to R
-    while (qh < qt) {
-      const i = q[qh++], di = dist[i];
-      if (di >= R) continue;
-      const x = i % rw, y = (i / rw) | 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        const yy = y + dy;
-        if (yy < 0 || yy >= rh) continue;
-        for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx;
-          if (xx < 0 || xx >= rw || (!dx && !dy)) continue;
-          const j = yy * rw + xx;
-          if (dist[j] > di + 1) { dist[j] = di + 1; q[qt++] = j; }
-        }
-      }
-    }
-    // 2) for each edge pixel, find the nearest solid subject pixel (beyond R)
-    const src = new Int32Array(n).fill(-1);
-    qh = qt = 0;
-    for (let i = 0; i < n; i++) if (dist[i] === 255 && d[i * 4 + 3] > 0) { src[i] = i; q[qt++] = i; }
-    while (qh < qt) {
-      const i = q[qh++], x = i % rw, y = (i / rw) | 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        const yy = y + dy;
-        if (yy < 0 || yy >= rh) continue;
-        for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx;
-          if (xx < 0 || xx >= rw || (!dx && !dy)) continue;
-          const j = yy * rw + xx;
-          if (src[j] < 0 && !matte[j] && dist[j] >= 1 && dist[j] <= R) { src[j] = src[i]; q[qt++] = j; }
-        }
-      }
-    }
-    // 3) un-mix the background out of each edge pixel
-    const [Br, Bg, Bb] = B;
-    for (let i = 0; i < n; i++) {
-      const di = dist[i];
-      if (di < 1 || di > R || matte[i]) continue;
-      const o = i * 4;
-      if (d[o + 3] === 0) continue;
-      const cr = d[o] - Br, cg = d[o + 1] - Bg, cb = d[o + 2] - Bb;
-      const s = src[i];
-      if (s < 0) {
-        // No solid subject nearby (very thin detail): only drop near-background pixels.
-        if (cr * cr + cg * cg + cb * cb < 24 * 24) d[o] = d[o + 1] = d[o + 2] = d[o + 3] = 0;
-        continue;
-      }
-      const so = s * 4;
-      const fr = d[so] - Br, fg = d[so + 1] - Bg, fb = d[so + 2] - Bb, ff = fr * fr + fg * fg + fb * fb;
-      if (ff < 30 * 30) continue; // subject color too close to the background to separate
-      let a = (cr * fr + cg * fg + cb * fb) / ff;
-      if (a >= 0.97) continue; // already solid subject
-      if (a < 0) a = 0;
-      const rr = cr - a * fr, rg = cg - a * fg, rb = cb - a * fb;
-      if (rr * rr + rg * rg + rb * rb > DEFRINGE_RESIDUAL * DEFRINGE_RESIDUAL) continue; // real detail, not a blend
-      if (a < 0.03) { d[o] = d[o + 1] = d[o + 2] = d[o + 3] = 0; continue; }
-      d[o] = d[so]; d[o + 1] = d[so + 1]; d[o + 2] = d[so + 2];
-      d[o + 3] = Math.round(d[o + 3] * a);
-    }
-  }
-  const expandRect = (r, n) => ({ x: r.x - n, y: r.y - n, w: r.w + n * 2, h: r.h + n * 2 });
 
   /** Pixels matching the color at (lx, ly) in layer coords. Returns Uint8Array (layer-sized) or null. */
   function matchMask(l, lx, ly, tol, contig) {
     const w = l.canvas.width, h = l.canvas.height;
     if (lx < 0 || ly < 0 || lx >= w || ly >= h) return null;
     return matchMaskData(pixelsOf(l.canvas), w, h, lx, ly, tol, contig);
-  }
-  function matchMaskData(d, w, h, lx, ly, tol, contig) {
-    const s = (ly * w + lx) * 4;
-    const r = d[s], g = d[s + 1], b = d[s + 2], a = d[s + 3];
-    const match = i => {
-      const o = i * 4, a2 = d[o + 3];
-      if (a === 0 || a2 === 0) return Math.abs(a2 - a) <= tol; // transparent: compare alpha only
-      return Math.abs(d[o] - r) <= tol && Math.abs(d[o + 1] - g) <= tol && Math.abs(d[o + 2] - b) <= tol && Math.abs(a2 - a) <= tol;
-    };
-    const n = w * h, out = new Uint8Array(n);
-    if (!contig) {
-      for (let i = 0; i < n; i++) if (match(i)) out[i] = 1;
-      return out;
-    }
-    const stack = new Int32Array(n);
-    let sp = 0;
-    const s0 = ly * w + lx;
-    out[s0] = 1;
-    stack[sp++] = s0;
-    while (sp > 0) {
-      const i = stack[--sp], x = i % w;
-      if (x > 0 && !out[i - 1] && match(i - 1)) { out[i - 1] = 1; stack[sp++] = i - 1; }
-      if (x < w - 1 && !out[i + 1] && match(i + 1)) { out[i + 1] = 1; stack[sp++] = i + 1; }
-      if (i >= w && !out[i - w] && match(i - w)) { out[i - w] = 1; stack[sp++] = i - w; }
-      if (i + w < n && !out[i + w] && match(i + w)) { out[i + w] = 1; stack[sp++] = i + w; }
-    }
-    return out;
   }
 
   /* ======================================================================
@@ -712,7 +452,7 @@
       if (!l.visible) continue;
       const lx = x - l.x, ly = y - l.y;
       if (lx < 0 || ly < 0 || lx >= l.canvas.width || ly >= l.canvas.height) continue;
-      const d = ctx2d(l.canvas).getImageData(lx, ly, 1, 1).data;
+      const d = ctx2d(l.canvas).getImageData(lx, ly, 1, 1, { colorSpace: 'srgb' }).data; // hex colors are sRGB
       if (d[3] > 0) return { hex: toHex(d[0], d[1], d[2]), a: d[3] };
     }
     if (state.artboard.bg && containsPt({ x: 0, y: 0, w: state.artboard.w, h: state.artboard.h }, x, y)) return { hex: state.artboard.bg, a: 255 };
@@ -727,38 +467,8 @@
     }
     return c;
   }
-  /** Zeroes pixels of `canvas` (covering `rect` in doc coords) that are outside the selection. */
-  function applyMask(canvas, rect, sel) {
-    const g = ctx2d(canvas), id = g.getImageData(0, 0, rect.w, rect.h), d = id.data;
-    for (let y = 0; y < rect.h; y++) {
-      const sy = rect.y + y - sel.y;
-      for (let x = 0; x < rect.w; x++) {
-        const sx = rect.x + x - sel.x;
-        const inside = sy >= 0 && sy < sel.h && sx >= 0 && sx < sel.w && sel.mask[sy * sel.w + sx] === 1;
-        if (!inside) { const o = (y * rect.w + x) * 4; d[o] = d[o + 1] = d[o + 2] = d[o + 3] = 0; }
-      }
-    }
-    g.putImageData(id, 0, 0);
-  }
   /** Selected pixels of a layer as a trimmed { canvas, x, y }, or null. */
-  function extractFromLayer(l, sel) {
-    const r = rectIntersect(layerRect(l), sel);
-    if (!r) return null;
-    // Selection is the subject and the matte is outside it → clean the cut-out's edges.
-    const R = sel.matte && !sel.matte.inside ? state.opts.defringe : 0;
-    const e = R ? rectIntersect(layerRect(l), expandRect(r, R)) : r;
-    const c = makeCanvas(e.w, e.h), g = ctx2d(c);
-    g.drawImage(l.canvas, l.x - e.x, l.y - e.y);
-    if (R) {
-      const id = g.getImageData(0, 0, e.w, e.h), matte = new Uint8Array(e.w * e.h);
-      for (let y = 0; y < e.h; y++) for (let x = 0; x < e.w; x++) if (!selAt(sel, e.x + x, e.y + y)) matte[y * e.w + x] = 1;
-      defringe(id.data, e.w, e.h, matte, sel.matte.color, R);
-      g.putImageData(id, 0, 0);
-    }
-    applyMask(c, e, sel);
-    const t = trimmed(c);
-    return t && { canvas: t.canvas, x: e.x + t.dx, y: e.y + t.dy };
-  }
+  function extractFromLayer(l, sel) { return extractPixels(l, sel, state.opts.defringe); }
   function extractMerged(sel) {
     const c = composite(sel);
     applyMask(c, sel, sel);
@@ -767,57 +477,18 @@
   }
   /** Clears selected pixels in a layer (copy-on-write). Returns 'empty' if nothing is left. */
   function clearInLayer(l, sel) {
-    const r = rectIntersect(layerRect(l), sel);
-    if (!r) return 'none';
-    // Selection is the background color → clean the edges of what's left.
-    const R = sel.matte && sel.matte.inside ? state.opts.defringe : 0;
-    const e = R ? rectIntersect(layerRect(l), expandRect(r, R)) : r;
-    const c = cloneCanvas(l.canvas), g = ctx2d(c);
-    const id = g.getImageData(e.x - l.x, e.y - l.y, e.w, e.h), d = id.data;
-    const matte = R ? new Uint8Array(e.w * e.h) : null;
-    for (let y = 0; y < e.h; y++) {
-      const sy = e.y + y - sel.y;
-      if (sy < 0 || sy >= sel.h) continue;
-      for (let x = 0; x < e.w; x++) {
-        const sx = e.x + x - sel.x;
-        if (sx < 0 || sx >= sel.w || !sel.mask[sy * sel.w + sx]) continue;
-        const i = y * e.w + x, o = i * 4;
-        d[o] = d[o + 1] = d[o + 2] = d[o + 3] = 0;
-        if (matte) matte[i] = 1;
-      }
-    }
-    if (R) defringe(d, e.w, e.h, matte, sel.matte.color, R);
-    g.putImageData(id, e.x - l.x, e.y - l.y);
+    const res = clearPixels(l, sel, state.opts.defringe);
+    if (res === 'none') return 'none';
     l.src = null; // pixel edit: bake the current size
-    const t = trimmed(c);
-    if (!t) return 'empty';
-    l.canvas = t.canvas;
-    l.x += t.dx;
-    l.y += t.dy;
+    if (!res) return 'empty';
+    l.canvas = res.canvas;
+    l.x = res.x;
+    l.y = res.y;
     return 'ok';
   }
   /* ---------- scaling (non-destructive until a pixel edit)
    * A scaled layer keeps its untouched pixels in `l.src`; `l.canvas` is the resampled
    * result. Any pixel edit bakes the current size in (clears `l.src`), like Sketch. */
-  function resample(src, w, h) {
-    w = Math.max(1, Math.round(w));
-    h = Math.max(1, Math.round(h));
-    let cur = src, cw = src.width, ch = src.height;
-    // Halve in steps when shrinking a lot — avoids jagged, aliased results.
-    while (cw / 2 >= w && ch / 2 >= h) {
-      cw = Math.max(w, Math.round(cw / 2));
-      ch = Math.max(h, Math.round(ch / 2));
-      const n = makeCanvas(cw, ch), g = ctx2d(n);
-      g.imageSmoothingQuality = 'high';
-      g.drawImage(cur, 0, 0, cw, ch);
-      cur = n;
-    }
-    const out = makeCanvas(w, h), g = ctx2d(out);
-    g.imageSmoothingEnabled = true;
-    g.imageSmoothingQuality = 'high';
-    g.drawImage(cur, 0, 0, w, h);
-    return out;
-  }
   function resizeLayer(l, x, y, w, h) {
     w = Math.max(1, Math.round(w));
     h = Math.max(1, Math.round(h));
@@ -850,12 +521,7 @@
   }
   function paintSelection(l, sel, rgb) {
     prepareLayerFor(l, sel);
-    const g = ctx2d(l.canvas);
-    const id = g.getImageData(sel.x - l.x, sel.y - l.y, sel.w, sel.h), d = id.data;
-    for (let i = 0; i < sel.mask.length; i++) {
-      if (sel.mask[i]) { const o = i * 4; d[o] = rgb[0]; d[o + 1] = rgb[1]; d[o + 2] = rgb[2]; d[o + 3] = 255; }
-    }
-    g.putImageData(id, sel.x - l.x, sel.y - l.y);
+    paintMask(l.canvas, l.x, l.y, sel, rgb);
   }
 
   /* ======================================================================
@@ -874,10 +540,56 @@
     toast.timer = setTimeout(() => t.classList.remove('show'), ms);
   }
 
+  /** A host opens its image as the document: artboard = the image, no undo step (Undo can't go back
+   *  to an empty document), nothing unsaved yet. */
+  function openImageDocument(canvas, name) {
+    return openLayersDocument(canvas.width, canvas.height, [{ canvas, name, x: 0, y: 0 }])[0];
+  }
+  /** A host opens several layers as the document (the Figma plugin: each selected Figma layer as a
+   *  bitmap): an artboard of w × h and layers bottom → top, { canvas, name, x, y, w?, h?, visible? }.
+   *  A layer shown at another size (w, h) keeps its original pixels (non-destructive scaling, as
+   *  after resizing it in Cutout: Original size brings them back). No undo step, nothing unsaved. */
+  function openLayersDocument(w, h, items) {
+    state.layers = [];
+    state.selected.clear();
+    state.active = null;
+    state.sel = null;
+    state.artboard = { w: Math.max(1, Math.round(w)), h: Math.max(1, Math.round(h)), bg: null };
+    const out = [];
+    for (const it of items) {
+      const l = newLayer(it.canvas, Math.round(it.x), Math.round(it.y), it.name);
+      if (it.w && it.h && (Math.round(it.w) !== it.canvas.width || Math.round(it.h) !== it.canvas.height)) resizeLayer(l, it.x, it.y, it.w, it.h);
+      if (it.visible === false) l.visible = false;
+      state.layers.push(l);
+      out.push(l);
+    }
+    if (out.length) selectOnly(out[out.length - 1].id);
+    undoStack.length = 0;
+    redoStack.length = 0;
+    fitView(true);
+    changed();
+    dirty = false;
+    return out;
+  }
+  /** Wide color: the first image of a document decides its color space. A photo with colors outside
+   *  sRGB (a phone photo, often) is edited in Display P3, so they aren't clipped and Save keeps them;
+   *  anything else stays sRGB, pixel for pixel. Later images go into the document's space. So an
+   *  image coming in is made into a canvas of the space this returns (from its decoded source). */
+  const startsDocument = () => !state.layers.length && !Host;
+  const incomingSpace = src => (startsDocument() ? (hasWideColors(src) ? 'display-p3' : 'srgb') : colorSpace());
+  /** A copy of a canvas (or image) in the space an incoming image goes into. */
+  function incomingCopy(src) {
+    const c = makeCanvas(src.width, src.height, incomingSpace(src));
+    ctx2d(c).drawImage(src, 0, 0);
+    return c;
+  }
   function addImageLayer(canvas, name, at) {
     pushHistory();
     let x, y;
-    if (!state.layers.length) {
+    // (with a host the document is its image: another image is always a new layer)
+    if (startsDocument()) useSpace(spaceOf(canvas));
+    else if (spaceOf(canvas) !== colorSpace()) canvas = cloneCanvas(canvas); // converted into the document's space
+    if (startsDocument()) {
       // The first image starts a new document: Save asks where again, instead of silently
       // overwriting the file the previous image was saved to. (openFiles names it after its file.)
       docName = 'cutout'; saveTarget = null;
@@ -904,7 +616,9 @@
    *  round-trip through the clipboard can shift semi-transparent colors slightly. */
   function sameImage(a, b) {
     if (a.width !== b.width || a.height !== b.height) return false;
-    const da = getData(a).data, db = getData(b).data;
+    // Both read in sRGB: Copy may have handed out the other color profile (clipped in sRGB)
+    const srgb = c => ctx2d(c).getImageData(0, 0, c.width, c.height, { colorSpace: 'srgb' }).data;
+    const da = srgb(a), db = srgb(b);
     for (let i = 0; i < da.length; i += 4) {
       if (Math.abs(da[i + 3] - db[i + 3]) > 2) return false;
       if (da[i + 3] > 8 && (Math.abs(da[i] - db[i]) > 3 || Math.abs(da[i + 1] - db[i + 1]) > 3 || Math.abs(da[i + 2] - db[i + 2]) > 3)) return false;
@@ -969,7 +683,7 @@
       return;
     }
     // A copy set up like Cutout's own layers, for fast pixel reads (hover, wand, eyedropper)
-    const l = addImageLayer(cloneCanvas(result.canvas), null, null);
+    const l = addImageLayer(incomingCopy(result.canvas), null, null);
     if (result.name) { l.name = result.name; changed(); }
     toast(`Pasted ${result.canvas.width} × ${result.canvas.height}`);
   }
@@ -1011,7 +725,7 @@
       const img = new Image();
       img.src = url;
       await img.decode();
-      const c = makeCanvas(w * scale, h * scale);
+      const c = makeCanvas(w * scale, h * scale, incomingSpace(img));
       ctx2d(c).drawImage(img, 0, 0, c.width, c.height);
       return c;
     } finally {
@@ -1021,7 +735,11 @@
   /** Handles the non-image part of a paste: a normal Figma copy, or SVG markup (Copy as SVG),
    *  both at 1× (the size they have in Figma). Returns true if it pasted something. */
   async function pasteText(text, html) {
-    if (isFigmaCopy(html)) { await pasteFigma(html); return true; }
+    if (isFigmaCopy(html)) {
+      if (!can('figmaPaste')) { toast('To edit Figma layers, select them in Figma, then open Cutout'); return true; }
+      await pasteFigma(html);
+      return true;
+    }
     const svg = extractSvg(text) || extractSvg(html);
     if (svg) {
       try {
@@ -1042,7 +760,7 @@
     try { clip = await Platform.readClipboard(); }
     catch (_) { toast(fmtKeys('Press Ctrl+V to paste')); return; }
     if (clip.image) {
-      try { pasteCanvas(await blobToCanvas(clip.image)); } catch (_) { toast('Couldn’t read the image'); }
+      try { pasteCanvas(await blobToCanvas(clip.image, incomingSpace)); } catch (_) { toast('Couldn’t read the image'); }
       return;
     }
     await pasteText(clip.text, clip.html);
@@ -1057,7 +775,7 @@
     if (!images.length) { if (files.length) toast('Not an image'); return; }
     for (const f of images) {
       try {
-        const c = await blobToCanvas(f);
+        const c = await blobToCanvas(f, incomingSpace);
         const name = f.name.replace(/\.[^.]+$/, '');
         const first = !state.layers.length;
         const at = dropAt && !first ? { x: Math.round(dropAt.x - c.width / 2), y: Math.round(dropAt.y - c.height / 2) } : null;
@@ -1094,8 +812,10 @@
     // Cut removes the copied pixels or layers; a merged copy (or the artboard) is only copied
     const cuts = cut && ((sel && source === 'layer') || source === 'layers');
     let cutStep = null; // the undo step of this cut, to take it back if the copy fails
-    Platform.copyImage(clip.canvas).then(
-      () => toast(`${cuts ? 'Cut' : 'Copied'} ${label}`),
+    internalFresh = true;
+    // Without the system clipboard (a host), the copy stays inside Cutout: Ctrl+V pastes it
+    (can('clipboard') ? Platform.copyImage(forOutput(clip.canvas)) : Promise.resolve()).then(
+      () => toast(`${cuts ? 'Cut' : 'Copied'} ${label}${can('clipboard') ? '' : '. Pastes in Cutout only'}`),
       () => {
         // The clipboard didn't take the image: a cut would have thrown the pixels away, so put
         // them back (unless something else was done since; then Undo still has them).
@@ -1232,6 +952,26 @@
     saveCanvasAs(clip.canvas, `${docName}-selection`);
   }
 
+  /** Flatten (Ctrl+E, as in Figma; Fireworks' Flatten Selection): the selected layers become one
+   *  bitmap layer, looking the same, in the place of the topmost. Hidden ones are left as they are. */
+  function flattenSelected() {
+    const picked = state.layers.filter(l => state.selected.has(l.id));
+    if (picked.length < 2) { toast('Select two or more layers'); return; }
+    const shown = picked.filter(l => l.visible);
+    if (shown.length < 2) { toast(shown.length ? 'Only one of them is visible' : 'The layers are hidden'); return; }
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const l of shown) { x0 = Math.min(x0, l.x); y0 = Math.min(y0, l.y); x1 = Math.max(x1, l.x + l.canvas.width); y1 = Math.max(y1, l.y + l.canvas.height); }
+    const rect = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    const c = composite(rect, { ids: new Set(shown.map(l => l.id)) }), t = trimmed(c);
+    pushHistory();
+    const top = shown[shown.length - 1];
+    const n = t ? newLayer(t.canvas, rect.x + t.dx, rect.y + t.dy, top.name) : newLayer(c, rect.x, rect.y, top.name);
+    insertAbove(n, top.id);
+    for (const l of shown) removeLayer(l.id);
+    selectOnly(n.id);
+    changed();
+  }
+
   function deleteSelectedLayers() {
     if (!state.selected.size) { toast('No layer selected'); return; }
     pushHistory();
@@ -1286,7 +1026,7 @@
     let l = activeLayer();
     if (hiddenLayer(l)) return;
     pushHistory();
-    const rgb = hexToRgb(state.opts.color);
+    const rgb = paintRgb(state.opts.color);
     if (!l) {
       l = newLayer(makeCanvas(sel.w, sel.h), sel.x, sel.y, 'Fill');
       state.layers.push(l);
@@ -1299,32 +1039,7 @@
   /* ---------- Smart fill: fill from the surroundings (content-aware fill, cutout/fill.js)
    * Fills the selection with patches copied from around it, so backgrounds, gradients and
    * texture continue through. Runs in a background worker so the window stays responsive. */
-  let fillWorker = null, fillBusy = false, fillJob = 0;
-  // Each fill gets an id, so a reply always reaches its own caller (the warm-up fills at launch
-  // can still be running when the first real fill starts).
-  const fillWaiting = new Map(); // id → { resolve, onMain }
-  function runPatchFill(data, w, h, mask) {
-    const onMain = () => ({ ok: cutoutPatchFill(data, w, h, mask), data });
-    return new Promise(resolve => {
-      try {
-        if (!fillWorker) {
-          const src = cutoutPatchFill.toString() +
-            '\nonmessage = e => { const { id, data, w, h, mask } = e.data; const ok = cutoutPatchFill(data, w, h, mask); postMessage({ id, ok, data }, [data.buffer]); };';
-          fillWorker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
-          fillWorker.onmessage = e => { const job = fillWaiting.get(e.data.id); if (job) { fillWaiting.delete(e.data.id); job.resolve(e.data); } };
-          // The worker failed: do the waiting fills here. Their `data` was copied to the worker, so it's intact.
-          fillWorker.onerror = () => {
-            fillWorker = null;
-            const jobs = [...fillWaiting.values()]; fillWaiting.clear();
-            for (const job of jobs) setTimeout(() => job.resolve(job.onMain()), 30);
-          };
-        }
-      } catch (_) { fillWorker = null; setTimeout(() => resolve(onMain()), 30); return; } // no workers here
-      const id = ++fillJob;
-      fillWaiting.set(id, { resolve, onMain });
-      fillWorker.postMessage({ id, data, w, h, mask });
-    });
-  }
+  let fillBusy = false;
   // Start the worker shortly after launch and run two tiny fills (one smooth, one patch-based)
   // so the first real Smart fill doesn't pay for starting and warming it up.
   (window.requestIdleCallback || (f => setTimeout(f, 1500)))(async () => {
@@ -1347,12 +1062,7 @@
     if (!r) { toast('Selection is outside the layer'); return; }
     if (fillBusy) { toast('Still filling…'); return; }
     // The selection plus a margin of surroundings to copy from.
-    const m = Math.min(400, Math.max(48, Math.round(Math.max(r.w, r.h) * 0.75)));
-    const c = rectIntersect(layerRect(l), expandRect(r, m));
-    const id = ctx2d(l.canvas).getImageData(c.x - l.x, c.y - l.y, c.w, c.h);
-    const mask = new Uint8Array(c.w * c.h);
-    let n = 0;
-    for (let y = 0; y < c.h; y++) for (let x = 0; x < c.w; x++) if (selAt(sel, c.x + x, c.y + y)) { mask[y * c.w + x] = 1; n++; }
+    const { rect: c, data: id, mask, n } = smartFillRegion(l, sel, r);
     if (!n) { toast('Selection is empty'); return; }
     fillBusy = true;
     const before = l.canvas, slow = setTimeout(() => toast('Filling…'), 300);
@@ -1364,7 +1074,7 @@
     if (getLayer(l.id) !== l || l.canvas !== before) { toast('The layer changed, so nothing was filled'); return; }
     pushHistory();
     prepareLayerFor(l, c);
-    ctx2d(l.canvas).putImageData(new ImageData(res.data, c.w, c.h), c.x - l.x, c.y - l.y);
+    ctx2d(l.canvas).putImageData(imageData(res.data, c.w, c.h), c.x - l.x, c.y - l.y);
     changed();
   }
 
@@ -1396,10 +1106,8 @@
     selectOnly(t.id);
     t.canvas = cloneCanvas(t.canvas);
     t.src = null; // pixel edit: bake the current size
-    const g = ctx2d(t.canvas), id = getData(t.canvas), d = id.data, rgb = hexToRgb(opts.color);
-    for (let i = 0; i < m.length; i++) {
-      if (m[i]) { const o = i * 4; d[o] = rgb[0]; d[o + 1] = rgb[1]; d[o + 2] = rgb[2]; d[o + 3] = 255; }
-    }
+    const g = ctx2d(t.canvas), id = getData(t.canvas), d = id.data, rgb = paintRgb(opts.color);
+    paintWhere(d, m, rgb);
     g.putImageData(id, 0, 0);
     changed();
   }
@@ -1908,11 +1616,19 @@
   let lastShrink = null;
   const shrinkIsFresh = () => lastShrink && state.sel === lastShrink.sel && state.layers.length === lastShrink.canvases.length && state.layers.every((l, k) => l.canvas === lastShrink.canvases[k]);
 
+  /* A host (the Figma plugin) sets artboard.origin = { x, y, sx, sy } when it opens an image: where
+   * that image's top left now is on the artboard, and its scale. Artboard changes keep it current, so
+   * the host can place the result where the image was. Replaced, never changed in place (undo copies
+   * the artboard shallowly). */
+  function shiftOrigin(dx, dy, base = state.artboard.origin) {
+    if (base) state.artboard.origin = { ...base, x: base.x - dx, y: base.y - dy };
+  }
   function setArtboardRect(r) {
     // Moves content so the new artboard starts at 0,0 — keeps everything visually in place.
     pushHistory();
     for (const l of state.layers) { l.x -= r.x; l.y -= r.y; }
     if (state.sel) state.sel = { ...state.sel, x: state.sel.x - r.x, y: state.sel.y - r.y };
+    shiftOrigin(r.x, r.y);
     state.artboard.w = r.w;
     state.artboard.h = r.h;
     userView(); // the content stays in place on screen, so the view is no longer the fit
@@ -1979,6 +1695,7 @@
   /** New (Ctrl+N only: a shortcut for select all + delete, not a menu command; the Cutout menu is
    *  for settings). An empty document, as at launch. One undo step, so nothing is lost by it. */
   function newDocument() {
+    if (!can('new')) return;
     const A = state.artboard;
     if (!state.layers.length && A.w === 800 && A.h === 600 && !A.bg) return;
     pushHistory();
@@ -1988,6 +1705,7 @@
     state.sel = null;
     artboardSel = false;
     state.artboard = { w: 800, h: 600, bg: null };
+    useSpace('srgb'); // the next first image decides again
     docName = 'cutout'; saveTarget = null;
     setTool('pointer');
     changed();
@@ -2063,8 +1781,10 @@
     }
   }
   $('#cbgTransparent').addEventListener('change', e => { $('#cbg').disabled = e.target.checked; });
-  $('#dlgCanvas').addEventListener('close', () => {
-    if ($('#dlgCanvas').returnValue !== 'ok') return;
+  // On Apply's submit (at the click, like the other dialogs), not the close event: Chromium fires that with
+  // the next frame, which a window covered by others never draws.
+  $('#dlgCanvas form').addEventListener('submit', e => {
+    if (!e.submitter || e.submitter.value !== 'ok') return;
     const A = state.artboard;
     const w = clamp(parseInt($('#cw').value, 10) || A.w, 1, 16000);
     const h = clamp(parseInt($('#ch').value, 10) || A.h, 1, 16000);
@@ -2124,13 +1844,14 @@
       g.drawImage(canvas, 0, 0);
       canvas = c;
     }
-    return canvasToBlob(canvas, mime, mime === 'image/jpeg' ? state.opts.jpegQ / 100 : undefined);
+    return canvasToBlob(forOutput(canvas), mime, mime === 'image/jpeg' ? state.opts.jpegQ / 100 : undefined);
   }
   function artboardBlob(mime) {
     const A = state.artboard;
     return canvasBlob(composite({ x: 0, y: 0, w: A.w, h: A.h }), mime, A.bg);
   }
   async function save(asNew) {
+    if (Host) { if (!asNew || can('saveFile')) Host.done(exportDocument()); return; } // a host takes the result back
     if (!state.layers.length && !state.artboard.bg) { toast('Nothing to save yet'); return; }
     try {
       if (!asNew && saveTarget && saveTarget.handle) {
@@ -2145,6 +1866,11 @@
       toast('Save failed');
     }
   }
+  /** The document for a host: artboard and layers (bottom → top). Canvases are never changed once
+   *  made, so a host can tell an untouched layer by its canvas. */
+  function exportDocument() {
+    return { artboard: { ...state.artboard }, layers: state.layers.map(l => ({ id: l.id, name: l.name, x: l.x, y: l.y, canvas: l.canvas, src: l.src || null, visible: l.visible })) };
+  }
   /** Saves an arbitrary piece (a selection or a layer) without changing the document's save target. */
   async function saveCanvasAs(canvas, name) {
     try {
@@ -2158,7 +1884,52 @@
   /* ======================================================================
    * View
    * ==================================================================== */
-  const stage = $('#stage'), vc = $('#view'), vg = vc.getContext('2d');
+  const stage = $('#stage'), vc = $('#view');
+  /* The view draws in the document's color space, so a wide-color screen (most Macs) shows a P3
+   * photo's real colors. A canvas's color space is fixed when it's made, so a P3 document draws into
+   * a second canvas under #view; #view stays on top, empty, and keeps the pointer events and focus. */
+  let vg = vc.getContext('2d'), vp3 = null;
+  function setViewSpace(cs) {
+    if (spaceOf(vg.canvas) === cs) return; // (spaceOf: some browsers report no color space; that means sRGB)
+    if (cs === 'display-p3') {
+      if (!vp3) {
+        vp3 = document.createElement('canvas');
+        vp3.className = 'view-p3';
+        vp3.setAttribute('aria-hidden', 'true');
+        vc.before(vp3);
+      }
+      vp3.hidden = false;
+      vp3.width = vc.width; vp3.height = vc.height;
+      vc.getContext('2d').clearRect(0, 0, vc.width, vc.height);
+      vg = vp3.getContext('2d', { colorSpace: 'display-p3' });
+    } else {
+      if (!vp3) return; // already drawing into #view
+      vp3.hidden = true; vp3.width = vp3.height = 1; // let its pixels go
+      vg = vc.getContext('2d');
+    }
+    readColors(); // the checkerboard pattern, made for the other canvas
+    requestRender();
+  }
+  /** Edit the document in a color space: new canvases follow it. */
+  function useSpace(cs) {
+    setColorSpace(cs);
+    showOutputSpace();
+  }
+  /* What goes out (Copy, Save, drag-out) is in the color profile chosen in the Cutout menu: sRGB by
+   * default (Figma files are sRGB unless set otherwise, and Figma uses an image's numbers as they
+   * are, never its profile), or Display P3. The document itself keeps a photo's full colors either
+   * way, so switching loses nothing; the view shows what will go out. */
+  const outSpace = () => (canP3 && !Host ? state.opts.outSpace : colorSpace());
+  function forOutput(c) {
+    const cs = outSpace();
+    if (spaceOf(c) === cs) return c;
+    const o = makeCanvas(c.width, c.height, cs);
+    ctx2d(o).drawImage(c, 0, 0);
+    return o;
+  }
+  function showOutputSpace() {
+    setViewSpace(colorSpace() === 'display-p3' && outSpace() === 'display-p3' ? 'display-p3' : 'srgb');
+  }
   const ZOOMS = [0.03, 0.05, 0.1, 0.125, 0.25, 0.333, 0.5, 0.667, 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
   let lastMouse = null; // device px, inside canvas
 
@@ -2220,36 +1991,9 @@
   function getSelPath() {
     const s = state.sel;
     if (s === selPathFor) return selPath;
-    const p = new Path2D(), { x, y, w, h, mask } = s;
-    // horizontal edges
-    for (let yy = 0; yy <= h; yy++) {
-      let run = -1;
-      for (let xx = 0; xx <= w; xx++) {
-        let edge = false;
-        if (xx < w) {
-          const a = yy > 0 ? mask[(yy - 1) * w + xx] : 0, b = yy < h ? mask[yy * w + xx] : 0;
-          edge = a !== b;
-        }
-        if (edge && run < 0) run = xx;
-        else if (!edge && run >= 0) { p.moveTo(x + run, y + yy); p.lineTo(x + xx, y + yy); run = -1; }
-      }
-    }
-    // vertical edges
-    for (let xx = 0; xx <= w; xx++) {
-      let run = -1;
-      for (let yy = 0; yy <= h; yy++) {
-        let edge = false;
-        if (yy < h) {
-          const a = xx > 0 ? mask[yy * w + xx - 1] : 0, b = xx < w ? mask[yy * w + xx] : 0;
-          edge = a !== b;
-        }
-        if (edge && run < 0) run = yy;
-        else if (!edge && run >= 0) { p.moveTo(x + xx, y + run); p.lineTo(x + xx, y + yy); run = -1; }
-      }
-    }
-    selPath = p;
+    selPath = selOutline(s);
     selPathFor = s;
-    return p;
+    return selPath;
   }
 
   let renderQueued = false, ants = 0, hoverId = null, labelRect = null;
@@ -2769,9 +2513,10 @@
       b.innerHTML = `<span></span><kbd class="menu-key"></kbd>`;
       b.firstChild.textContent = it.label;
       if (hasChecks) b.firstChild.prepend(Object.assign(document.createElement('span'), { className: 'check', textContent: it.checked ? '✓' : '' }));
-      if (it.key) b.lastChild.textContent = fmtKeys(it.key); else b.lastChild.remove();
+      const itKey = shownKey(it.key);
+      if (itKey) b.lastChild.textContent = fmtKeys(itKey); else b.lastChild.remove();
       b.setAttribute('aria-label', it.label);
-      if (it.key && /^(Ctrl|Alt|Shift|Del|F\d)/.test(it.key)) b.setAttribute('aria-keyshortcuts', it.key.replace(/Ctrl/g, IS_MAC ? 'Meta' : 'Control').replace(/^Del$/, 'Delete'));
+      if (itKey && /^(Ctrl|Alt|Shift|Del|F\d)/.test(itKey)) b.setAttribute('aria-keyshortcuts', itKey.replace(/Ctrl/g, IS_MAC ? 'Meta' : 'Control').replace(/^Del$/, 'Delete'));
       b.addEventListener('click', () => { closeMenu(); it.run(); });
       menuEl.appendChild(b);
     }
@@ -2808,9 +2553,8 @@
   const artboardMenu = () => [
     { label: 'Copy artboard', key: 'Ctrl+C', run: () => { state.selected.clear(); state.active = null; state.sel = null; changed(); copy(false); } },
     ...pasteMenuItems(),
-    '-',
-    { label: 'Save', key: 'Ctrl+S', run: () => save(false) },
-    { label: 'Save as…', key: 'Ctrl+Shift+S', run: () => save(true) },
+    // (in a host, the host's own button (the plugin's Done) ends the session; Ctrl+S still does)
+    ...(Host ? [] : ['-', { label: 'Save', key: 'Ctrl+S', run: () => save(false) }, { label: 'Save as…', key: 'Ctrl+Shift+S', run: () => save(true) }]),
     '-',
     { label: 'Canvas size…', key: 'Ctrl+Alt+C', run: openCanvasDialog },
     { label: 'Image size…', key: 'Ctrl+Alt+I', run: openImageDialog },
@@ -2826,8 +2570,8 @@
       { label: 'Rename', key: 'F2', disabled: !one, run: () => startRename(l.id) },
       { label: 'Delete', key: 'Del', run: deleteSelectedLayers },
       '-',
-      { label: 'Edit pixels', key: 'Double-click', disabled: !one, run: () => setTool('marquee') },
       { label: 'Original size', disabled: !state.layers.some(x => state.selected.has(x.id) && isScaled(x)), run: originalSize },
+      { label: 'Flatten', key: 'Ctrl+E', disabled: state.selected.size < 2, run: flattenSelected },
       '-',
       { label: 'Flip horizontal', key: 'Shift+H', run: () => transformLayers('h') },
       { label: 'Flip vertical', key: 'Shift+V', run: () => transformLayers('v') },
@@ -2838,7 +2582,7 @@
       { label: 'Shrink to content', run: shrinkToContent },
       { label: 'Clear corners', run: clearCorners },
       '-',
-      { label: 'Save layer as…', disabled: !one, run: () => saveCanvasAs(l.canvas, l.name) },
+      ...(can('saveFile') ? [{ label: 'Save layer as…', disabled: !one, run: () => saveCanvasAs(l.canvas, l.name) }] : []),
       { label: 'Fit artboard to layer', disabled: !one, run: () => setArtboardRect(layerRect(l)) },
       '-',
       { label: 'Bring to front', key: 'Ctrl+Shift+]', run: () => arrange('top') },
@@ -2863,7 +2607,7 @@
     { label: 'Straighten', run: straighten },
     { label: 'Clear corners', run: clearCorners },
     '-',
-    { label: 'Save selection as…', run: saveSelectionAs },
+    ...(can('saveFile') ? [{ label: 'Save selection as…', run: saveSelectionAs }] : []),
     { label: 'Trim to selection', run: trimToSelection },
     '-',
     { label: 'Deselect', key: 'Ctrl+D', run: deselect },
@@ -2880,7 +2624,7 @@
   const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
   function applyTheme() {
     const pref = state.opts.theme || 'system';
-    const dark = pref === 'dark' || (pref === 'system' && darkMq.matches);
+    const dark = Host && Host.theme ? Host.theme() === 'dark' : pref === 'dark' || (pref === 'system' && darkMq.matches);
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     Platform.setTheme(pref); // desktop app: native title bar
     // Title bar (Edge app window) follows the theme too — same color as the top bar (--panel).
@@ -2894,17 +2638,23 @@
     savePrefs();
     applyTheme();
   }
+  // Controls for features a host switches off (hidden, so they also leave the accessibility tree)
+  if (!can('appMenu')) $('#appMenu').hidden = true;
+  if (!can('clipboard')) $('.topbar [data-cmd="copy"]').hidden = true;
   $('#appMenu').addEventListener('click', e => {
     if (closeMenu()) return; // second click closes it
     const r = e.currentTarget.getBoundingClientRect(), t = state.opts.theme || 'system';
     const kb = { opener: e.currentTarget, keyboard: e.detail === 0 }; // detail 0: Enter or Space, not a click
     showMenu([
-      { heading: 'Theme' },
-      { label: 'System', checked: t === 'system', run: () => setTheme('system') },
-      { label: 'Light', checked: t === 'light', run: () => setTheme('light') },
-      { label: 'Dark', checked: t === 'dark', run: () => setTheme('dark') },
+      ...(can('theme') ? [{ heading: 'Theme' },
+        { label: 'System', checked: t === 'system', run: () => setTheme('system') },
+        { label: 'Light', checked: t === 'light', run: () => setTheme('light') },
+        { label: 'Dark', checked: t === 'dark', run: () => setTheme('dark') }] : []),
+      ...(showsOutSpace ? [...(can('theme') ? ['-'] : []), { heading: 'Color profile' },
+        { label: 'sRGB', checked: state.opts.outSpace === 'srgb', run: () => setOutSpace('srgb') },
+        { label: 'Display P3', checked: state.opts.outSpace === 'display-p3', run: () => setOutSpace('display-p3') }] : []),
       // On the Mac app, About and Check for Updates are in the menu bar (Cutout → About Cutout)
-      ...(IS_MAC && Platform.isNative ? [] : ['-',
+      ...(IS_MAC && Platform.isNative ? [] : [...(can('theme') ? ['-'] : []),
         ...(updatesOn ? [{ label: 'Check for Updates', run: checkUpdates }] : []),
         { label: 'About Cutout', run: openAbout }]),
     ], r.left, r.bottom + 4, kb);
@@ -2913,10 +2663,25 @@
   /* Updates (installed desktop app). main.js checks GitHub once a day and sends what it finds here;
    * Check for Updates asks right away. Dialogs wait while another dialog is open or a drag runs. */
   let updatesOn = false, offered = null; // offered: the version in the open Update dialog
+  let waitingUpdate = null, downloading = false; // waitingUpdate: the newest result waiting for a free moment
   Platform.updateSupported.then(on => { updatesOn = !!on; });
   function whenFree(fn) {
     if (!document.querySelector('dialog[open]') && !drag) { fn(); return; }
     setTimeout(() => whenFree(fn), 1000);
+  }
+  /** One update dialog at a time: a second result while one waits replaces it, and an "available"
+   *  result is dropped while that dialog is open or its download runs (a second check, or the daily one). */
+  function offerUpdate(r) {
+    if (r.status !== 'ready' && (downloading || $('#dlgUpdate').open)) return;
+    const queued = waitingUpdate;
+    waitingUpdate = r;
+    if (queued) return;
+    whenFree(() => {
+      const next = waitingUpdate;
+      waitingUpdate = null;
+      if (next.status !== 'ready' && downloading) return;
+      showUpdate(next);
+    });
   }
   function showUpdate(r) {
     $('#toast').classList.remove('show');
@@ -2939,12 +2704,13 @@
     try {
       const r = await Platform.checkForUpdates();
       if (r.status === 'current') toast('Cutout is up to date');
-      else if (r.status === 'available' || r.status === 'ready') whenFree(() => showUpdate(r));
+      else if (r.status === 'available' && downloading) toast(`Downloading Cutout ${r.version}`);
+      else if (r.status === 'available' || r.status === 'ready') offerUpdate(r);
       else toast('Couldn’t check for updates');
     } catch (_) { toast('Couldn’t check for updates'); }
     finally { checkUpdates.busy = false; }
   }
-  Platform.onUpdate(r => whenFree(() => showUpdate(r)));
+  Platform.onUpdate(offerUpdate);
   // Download progress: the toast stays up while the download runs (read out once, at the start)
   Platform.onUpdateProgress(pct => {
     if (!offered) return;
@@ -2954,18 +2720,23 @@
     clearTimeout(toast.timer);
     toast.timer = setTimeout(() => t.classList.remove('show'), 4000);
   });
-  $('#dlgUpdate').addEventListener('close', async e => {
-    const choice = e.currentTarget.returnValue;
+  // The choice is taken from the pressed button (the form's submit event, right away), not the dialog's
+  // close event: Chromium fires that with the next frame, and a window covered by others draws none,
+  // so the choice could arrive much later or not at all (seen in tests). Esc closes without a submit = Later.
+  $('#dlgUpdate form').addEventListener('submit', async e => {
+    const choice = e.submitter && e.submitter.value;
     if (choice === 'skip') { Platform.skipUpdate(); return; }
     if (choice !== 'download') return; // Later
     toast(`Downloading Cutout ${offered}`);
+    downloading = true;
     const r = await Platform.downloadUpdate().catch(() => ({ status: 'error' }));
-    if (r.status === 'ready') whenFree(() => showUpdate(r));
+    downloading = false;
+    if (r.status === 'ready') offerUpdate(r);
     else if (r.status === 'cancel' || r.status === 'moving') { /* Mac: the move question was answered; moving reopens Cutout */ }
     else toast('Couldn’t download the update');
   });
-  $('#dlgUpdateReady').addEventListener('close', e => {
-    if (e.currentTarget.returnValue === 'restart') Platform.restartToUpdate();
+  $('#dlgUpdateReady form').addEventListener('submit', e => {
+    if (e.submitter && e.submitter.value === 'restart') Platform.restartToUpdate();
   });
 
   /** About: the icon, the name, the version, then User Guide and Privacy Policy links (app stores
@@ -3161,7 +2932,7 @@
         t.src = null; // pixel edit: bakes in the current scale
         const g = ctx2d(t.canvas);
         g.save();
-        if (state.sel) g.clip(selectionPath(state.sel, t)); // with a selection, only erase inside it
+        if (state.sel) g.clip(selectionPath(state.sel, t.x, t.y)); // with a selection, only erase inside it
         g.globalCompositeOperation = 'destination-out';
         g.lineCap = g.lineJoin = 'round';
         g.lineWidth = state.opts.eraserSize;
@@ -3174,19 +2945,6 @@
   });
 
   /* ---------- eraser */
-  /** Selection mask as a fillable path in a layer's coordinates (one rect per horizontal run). */
-  function selectionPath(sel, l) {
-    const p = new Path2D(), ox = sel.x - l.x, oy = sel.y - l.y;
-    for (let y = 0; y < sel.h; y++) {
-      let run = -1;
-      for (let x = 0; x <= sel.w; x++) {
-        const on = x < sel.w && sel.mask[y * sel.w + x];
-        if (on && run < 0) run = x;
-        else if (!on && run >= 0) { p.rect(ox + run, oy + y, x - run, 1); run = -1; }
-      }
-    }
-    return p;
-  }
   function eraseTo(dr, d) {
     const l = getLayer(dr.id);
     if (!l) return;
@@ -3329,6 +3087,8 @@
         state.artboard.h = y1 - y0;
         for (const it of drag.layers) { it.l.x = it.x - x0; it.l.y = it.y - y0; }
         if (o.sel) state.sel = { ...o.sel, x: o.sel.x - x0, y: o.sel.y - y0 };
+        if (!('origin' in drag)) drag.origin = state.artboard.origin; // as the drag began
+        shiftOrigin(x0, y0, drag.origin);
         userView();
         view.ox = o.ox + x0 * view.s;
         view.oy = o.oy + y0 * view.s;
@@ -3574,7 +3334,7 @@
     const c = sampleColor(px.x, px.y);
     $('#cursorChip').style.background = c ? c.hex : 'transparent';
     $('#cursorChip').style.visibility = c ? 'visible' : 'hidden';
-    $('#cursorColor').textContent = c ? `${c.hex.toUpperCase()}${c.a < 255 ? ` · ${Math.round((c.a / 255) * 100)}%` : ''}` : 'transparent';
+    $('#cursorColor').textContent = c ? `${c.hex.toUpperCase()}${c.a < 255 ? ` · ${Math.round((c.a / 255) * 100)}%` : ''}` : 'Transparent';
   }
 
   const CURSORS = { pointer: 'default', marquee: 'crosshair', wand: 'crosshair', bucket: 'crosshair', eraser: 'crosshair', hand: 'grab' };
@@ -3601,8 +3361,16 @@
   });
 
   /* ---------- clipboard paste */
+  // Without the system clipboard, leaving the window may mean something newer was copied elsewhere
+  window.addEventListener('blur', () => { if (!can('clipboard')) internalFresh = false; });
   document.addEventListener('paste', async e => {
     if (isTyping(e.target) || document.querySelector('dialog[open]')) return;
+    if (!can('clipboard') && internalClip && internalFresh && state.layers.length) {
+      e.preventDefault();
+      addImageLayer(internalClip.canvas, null, { x: internalClip.x, y: internalClip.y });
+      toast(`Pasted ${internalClip.canvas.width} × ${internalClip.canvas.height}`);
+      return;
+    }
     const items = e.clipboardData ? Array.from(e.clipboardData.items) : [];
     const item = items.find(i => i.kind === 'file' && i.type.startsWith('image/'));
     if (!item) {
@@ -3614,7 +3382,7 @@
       return;
     }
     e.preventDefault();
-    try { pasteCanvas(await blobToCanvas(item.getAsFile())); }
+    try { pasteCanvas(await blobToCanvas(item.getAsFile(), incomingSpace)); }
     catch (_) { toast('Couldn’t read the image'); }
   });
 
@@ -3672,13 +3440,18 @@
     }
     const ctrl = e.ctrlKey || e.metaKey, shift = e.shiftKey, alt = e.altKey, code = e.code;
     // On a Mac, Option+letter types a special character (Option+A = "å"), so read the physical key.
-    const key = IS_MAC && alt && /^Key[A-Z]$/.test(code) ? code.slice(3).toLowerCase() : e.key.toLowerCase();
+    // Elsewhere Ctrl+Alt is AltGr on many layouts (US-International: Ctrl+Alt+C = "©"): when it
+    // doesn't give a plain letter, read the physical key too.
+    const physical = /^Key[A-Z]$/.test(code) && alt && (IS_MAC || (ctrl && !/^[a-z]$/i.test(e.key)));
+    const key = physical ? code.slice(3).toLowerCase() : e.key.toLowerCase();
 
     if (e.key === ' ') {
       e.preventDefault();
       if (!spaceDown) { spaceDown = true; updateCursor(); }
       return;
     }
+    // A shortcut the host also acts on (Figma: Ctrl+Alt+C copies properties) is the host's alone
+    if (TAKEN_KEYS.size && TAKEN_KEYS.has([ctrl && 'Ctrl', alt && 'Alt', shift && 'Shift', key.length === 1 ? key.toUpperCase() : e.key].filter(Boolean).join('+'))) return;
     if (ctrl && alt) {
       if (key === 'c') openCanvasDialog();
       else if (key === 'i') openImageDialog();
@@ -3714,7 +3487,7 @@
       else if (key === 'j') selToLayer(shift);
       else if (key === 'o') openFiles();
       else if (key === 'n') newDocument();
-      else if (key === 'e') save(true); // old Export shortcut = Save As
+      else if (key === 'e' && !shift) flattenSelected(); // as in Figma (it used to be a second Save as)
       else if (code === 'Equal' || code === 'NumpadAdd') zoomStep(1);
       else if (code === 'Minus' || code === 'NumpadSubtract') zoomStep(-1);
       else if (code === 'Digit0' || code === 'Numpad0') fitView(false);
@@ -3787,6 +3560,85 @@
     }
   });
 
+  /* Layers panel width: drag its left edge (or Tab to the handle and use the arrows), double-click
+   * or Enter resets. The chosen width is remembered (prefs.layersWidth); a window too narrow for it
+   * shrinks the panel for now so the canvas keeps STAGE_MIN, and the chosen width comes back when the
+   * window widens. The canvas keeps its left edge, so the image doesn't move while the panel resizes. */
+  const LAYERS_W = { def: 232, min: 200, max: 480 }, TOOLBAR_W = 52, STAGE_MIN = 360;
+  const mainEl = $('.main'), panelResize = $('#panelResize');
+  const clampLayersW = w => Math.round(Math.min(LAYERS_W.max, Math.max(LAYERS_W.min, +w || LAYERS_W.def)));
+  let layersWant = clampLayersW(state.opts.layersWidth);
+  if (state.opts.layersWidth !== undefined && state.opts.layersWidth !== layersWant) state.opts.layersWidth = layersWant;
+  const layersRoom = () => Math.max(LAYERS_W.min, Math.min(LAYERS_W.max, window.innerWidth - TOOLBAR_W - STAGE_MIN));
+  const layersWidth = () => Math.min(layersWant, layersRoom());
+  function applyLayersWidth() {
+    const w = layersWidth();
+    mainEl.style.setProperty('--layers-w', w + 'px');
+    panelResize.setAttribute('aria-valuenow', w);
+    panelResize.setAttribute('aria-valuemin', LAYERS_W.min);
+    panelResize.setAttribute('aria-valuemax', layersRoom());
+  }
+  // A width the window has room for is taken as is. Asking for the room or more (End, ArrowLeft or
+  // a drag outward in a squeezed panel) never lowers a larger remembered width: the panel is already
+  // as wide as the window allows. `exact` (reset, Esc) always takes the width given.
+  function setLayersWidth(w, save = true, exact = false) {
+    const c = clampLayersW(w), room = layersRoom();
+    layersWant = exact || c < room ? c : Math.max(layersWant, room);
+    applyLayersWidth();
+    if (save) { state.opts.layersWidth = layersWant; savePrefs(); }
+  }
+  applyLayersWidth();
+  window.addEventListener('resize', applyLayersWidth);
+  let panelDrag = null; // { id, x, w (width when the drag started), want }
+  function endPanelDrag(cancel) {
+    if (!panelDrag) return;
+    const d = panelDrag; panelDrag = null;
+    try { panelResize.releasePointerCapture(d.id); } catch (_) { /* already released */ }
+    panelResize.classList.remove('dragging');
+    document.body.classList.remove('panel-resizing');
+    if (cancel) setLayersWidth(d.want, false, true);
+    else { state.opts.layersWidth = layersWant; savePrefs(); }
+  }
+  panelResize.addEventListener('mousedown', e => e.preventDefault()); // no focus ring, no text selection
+  panelResize.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    panelDrag = { id: e.pointerId, x: e.clientX, w: layersWidth(), want: layersWant };
+    try { panelResize.setPointerCapture(e.pointerId); } catch (_) { /* synthetic pointer (Firefox throws) */ }
+    panelResize.classList.add('dragging');
+    document.body.classList.add('panel-resizing');
+  });
+  panelResize.addEventListener('pointermove', e => {
+    if (!panelDrag) return;
+    if (!e.buttons) { endPanelDrag(false); return; } // the release happened outside the window
+    setLayersWidth(panelDrag.w - (e.clientX - panelDrag.x), false); // the panel grows to the left
+  });
+  panelResize.addEventListener('pointerup', () => endPanelDrag(false));
+  panelResize.addEventListener('pointercancel', () => endPanelDrag(true));
+  // Capture lost without a release (another window took focus mid-drag): end the drag where it is,
+  // or the resize cursor and the text-selection block would stay over the whole app
+  panelResize.addEventListener('lostpointercapture', () => endPanelDrag(false));
+  window.addEventListener('blur', () => endPanelDrag(false));
+  panelResize.addEventListener('dblclick', () => setLayersWidth(LAYERS_W.def, true, true));
+  // Esc mid-drag puts the width back (like Esc on other drags); it never reaches the canvas commands
+  document.addEventListener('keydown', e => {
+    if (panelDrag && e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); endPanelDrag(true); }
+  }, true);
+  panelResize.addEventListener('keydown', e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const step = e.shiftKey ? 40 : 8, w = layersWidth();
+    let to = null;
+    if (e.key === 'ArrowLeft') to = w + step;        // wider: the edge moves left
+    else if (e.key === 'ArrowRight') to = w - step;
+    else if (e.key === 'Home') to = LAYERS_W.min;
+    else if (e.key === 'End') to = layersRoom();
+    else if (e.key === 'Enter') to = LAYERS_W.def;
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); return; } // not a nudge for the layer
+    if (to === null) return;
+    e.preventDefault(); e.stopPropagation();
+    setLayersWidth(to, true, e.key === 'Enter' || e.key === 'Home');
+  });
+
   /* ======================================================================
    * Chrome: tools, options, layers panel
    * ==================================================================== */
@@ -3818,6 +3670,17 @@
   $('#fillContig').checked = state.opts.fillContig;
   $('#defringe').value = String(state.opts.defringe);
   $('#defringe').addEventListener('change', e => { state.opts.defringe = +e.target.value; savePrefs(); e.target.blur(); });
+  /* Color profile of what goes out (Copy, Save, drag-out): a setting, set once to match your Figma files.
+   * In the Cutout menu under Theme, on every platform; only where canvases can be Display P3, and not
+   * in a host (it has no Cutout menu). */
+  const showsOutSpace = canP3 && !Host;
+  function setOutSpace(v) {
+    state.opts.outSpace = v === 'display-p3' ? 'display-p3' : 'srgb';
+    savePrefs();
+    if (dragOut && dragOut.url) URL.revokeObjectURL(dragOut.url);
+    dragOut = null; // a layer row prepared for dragging out is made again in the new profile
+    showOutputSpace();
+  }
   $('#eraserSize').value = $('#eraserSizeNum').value = state.opts.eraserSize;
   $('#eraserSize').addEventListener('input', e => setEraserSize(+e.target.value));
   $('#eraserSize').addEventListener('change', e => e.target.blur());
@@ -3848,6 +3711,7 @@
     copy: () => copy(false),
     save: () => save(false),
     originalSize,
+    flatten: flattenSelected,
     selDelete: deleteSelectionPixels,
     copyToLayer: () => selToLayer(false),
     cutToLayer: () => selToLayer(true),
@@ -3897,6 +3761,7 @@
     // Align / distribute: Pointer tool with layers selected (distribute needs 3+).
     $('#alignProps').classList.toggle('show', state.tool === 'pointer' && state.selected.size > 0 && !state.sel);
     $$('#alignProps [data-distribute]').forEach(b => { b.disabled = state.selected.size < 3; });
+    $('#btnFlatten').disabled = state.selected.size < 2;
     // Spacing field: the gap when all gaps are equal, "Mixed" otherwise; off unless the selection is a row/column.
     const run = state.tool === 'pointer' && !state.sel ? selectionRun() : null, gn = $('#gapNum');
     $('#spacingField').classList.toggle('disabled', !run);
@@ -4075,6 +3940,7 @@
       resizeLayer(l, l.x * sx, l.y * sy, l.canvas.width * sx, l.canvas.height * sy);
     }
     state.sel = null;
+    if (A.origin) A.origin = { x: A.origin.x * sx, y: A.origin.y * sy, sx: A.origin.sx * sx, sy: A.origin.sy * sy };
     A.w = w;
     A.h = h;
     changed();
@@ -4259,6 +4125,7 @@
       selectOnly(id);
     }
     changed();
+    if (e.detail === 2 && !e.shiftKey && !e.ctrlKey && !e.metaKey) startRename(id); // double-click
   });
   layersEl.addEventListener('contextmenu', e => {
     const li = e.target.closest('.layer');
@@ -4269,14 +4136,9 @@
     changed();
     showMenu(layerMenu(), e.clientX, e.clientY);
   });
-  // Rename: double-click the row, F2, or right-click → Rename.
-  // (A click redraws the list, so the double-click's target can be a row that no longer exists —
-  //  find the row under the pointer instead.)
-  layersEl.addEventListener('dblclick', e => {
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    const li = el && el.closest('#layers .layer');
-    if (li && !el.closest('.eye')) startRename(+li.dataset.id);
-  });
+  // Rename: double-click the row, F2, or right-click → Rename. (The double-click is the click
+  // handler's second click, e.detail 2: the first click rebuilds the list, and with the row replaced
+  // between the clicks Chromium sends no dblclick at all.)
   function startRename(id) {
     const l = getLayer(id);
     const li = l && layersEl.querySelector(`.layer[data-id="${id}"]`);
@@ -4324,7 +4186,7 @@
     if (!l || (dragOut && dragOut.canvas === l.canvas)) return;
     if (dragOut && dragOut.url) URL.revokeObjectURL(dragOut.url);
     const prep = dragOut = { canvas: l.canvas, url: null, bytes: null };
-    canvasToBlob(prep.canvas, 'image/png').then(b => {
+    canvasToBlob(forOutput(prep.canvas), 'image/png').then(b => {
       if (dragOut !== prep) return; // another row was pressed meanwhile
       prep.url = URL.createObjectURL(b);
       if (Platform.isNative) b.arrayBuffer().then(buf => { if (dragOut === prep) prep.bytes = new Uint8Array(buf); });
@@ -4336,7 +4198,9 @@
     dragLayerId = +li.dataset.id;
     const l = getLayer(dragLayerId);
     e.dataTransfer.effectAllowed = 'copyMove';
-    if (l) {
+    // (Firefox starts a drag only with some data: with drag-out off, reordering still needs this)
+    if (!can('dragOut')) e.dataTransfer.setData('application/x-cutout-layer', String(dragLayerId));
+    if (l && can('dragOut')) {
       const name = (l.name || 'layer').replace(/[\\/:*?"<>|]/g, '-');
       const ready = dragOut && dragOut.canvas === l.canvas ? dragOut : null;
       const bytes = Platform.isNative && ready && ready.bytes;
@@ -4348,7 +4212,7 @@
       }
       // A self-contained data URL (made once per drag): for apps like Figma that take images dragged
       // from web pages, and as the file when the prepared PNG isn't ready yet.
-      const dataUrl = l.canvas.toDataURL('image/png'), url = (ready && ready.url) || dataUrl;
+      const dataUrl = forOutput(l.canvas).toDataURL('image/png'), url = (ready && ready.url) || dataUrl;
       // As a file: folders, the Desktop, apps that take dropped files.
       e.dataTransfer.setData('DownloadURL', `image/png:${name}.png:${url}`);
       // As a web image (what a browser attaches when you drag an <img>).
@@ -4392,12 +4256,19 @@
   function resize() {
     dpr = window.devicePixelRatio || 1;
     const r = stage.getBoundingClientRect();
-    vc.width = Math.max(1, Math.round(r.width * dpr));
-    vc.height = Math.max(1, Math.round(r.height * dpr));
+    const w = Math.max(1, Math.round(r.width * dpr)), h = Math.max(1, Math.round(r.height * dpr));
+    // A window resize calls this twice (the window event and the ResizeObserver): the second finds
+    // the size already set and has nothing to redraw
+    if (booted && vc.width === w && vc.height === h) return;
+    if (vc.width !== w) vc.width = w; // setting a canvas's size clears it, even to the same size
+    if (vc.height !== h) vc.height = h;
+    if (vp3 && !vp3.hidden) { if (vp3.width !== w) vp3.width = w; if (vp3.height !== h) vp3.height = h; } // the P3 view (wide color)
     if (!booted) { booted = true; readColors(); }
     if (!state.layers.length) fitView(true); // keep an empty artboard centered as the window settles
     else if (viewFit) fitView(viewFit.capAt100); // an image just opened: keep it fitted while the window settles
-    requestRender();
+    // Draw now, not at the next frame: the cleared canvas would show in between, and while the window
+    // is being resized the artboard blinked out (ResizeObserver runs before paint, so this frame has it)
+    render();
   }
   new ResizeObserver(resize).observe(stage);
   window.addEventListener('resize', resize);
@@ -4424,10 +4295,12 @@
   });
 
   readColors();
+  if (Host) applyTheme(); // a host decides the theme (theme.js used the stored setting before the first paint)
   setTool('pointer');
   changed();
   Platform.onOpenFiles(files => openFiles(files)); // desktop app: Open with, command line, second launch
   if (Platform.canReadClipboard) $('#btnPaste').hidden = false;
+  if (TAKEN_KEYS.size) $$('[title]').forEach(el => { for (const k of TAKEN_KEYS) el.title = el.title.replace(` (${k})`, ''); });
   if (IS_MAC) $$('[title]').forEach(el => { el.title = fmtKeys(el.title); }); // ⌘ / ⌥ / ⇧ in tooltips
   $$('svg').forEach(el => el.setAttribute('aria-hidden', 'true')); // icons are decoration: each control has a name
 
@@ -4450,5 +4323,5 @@
   }
 
   // Handy for debugging from the console.
-  window.Cutout = { state, view, render, autoScrolling: () => !!auto, undo, redo, addImageLayer, makeCanvas, ctx2d, changed, setTool, historyBytes, compactHistory, isDirty: () => dirty };
+  window.Cutout = { state, view, render, exportDocument, artboardBlob, sampleColor, forOutput, setOutSpace, useSpace, viewSpace: () => spaceOf(vg.canvas), applyTheme, openImageDocument, openLayersDocument, toast, autoScrolling: () => !!auto, fitted: () => !!viewFit, undo, redo, addImageLayer, makeCanvas, ctx2d, changed, setTool, historyBytes, compactHistory, isDirty: () => dirty };
 })();
