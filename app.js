@@ -33,14 +33,17 @@
    * ==================================================================== */
   const {
     makeCanvas, ctx2d, cloneCanvas, getData, pixelsOf, releasePixels, canvasToBlob, opaqueBounds, trimmed,
-    blobToCanvas, resample, toHex, paintRgb,
+    blobToCanvas, tooLarge, resample, toHex, paintRgb,
     canP3, setColorSpace, colorSpace, spaceOf, hasWideColors,
     rectIntersect, rectUnion, imageRect: layerRect, containsPt, expandRect,
     selFromRect, selNormalize, selAt, selClipTo, selCombine, selNudgeEdge, selInvert, selectionPath, selOutline,
     matchMaskData,
     applyMask, extractPixels, clearPixels, paintMask, paintWhere,
-    smartFillRegion, runPatchFill, imageData,
+    smartFillRegion, runPatchFill, cancelPatchFill, imageData,
   } = window.CutoutPixels;
+  const Scan = window.CutoutScan; // finding an object on a plain background (cutout/scan.js)
+  const Snap = window.CutoutSnap, { bestSnap, existingGaps, spacingSnap, gapGuides, crossMid } = Snap; // snapping and spacing guides (cutout/snap.js)
+  const { evalExpr } = window.CutoutExpr; // number-field math (cutout/expr.js)
 
   /* ======================================================================
    * Platform (file + clipboard I/O)
@@ -164,7 +167,7 @@
     /** Desktop app on Mac: Edit menu commands (undo / redo / selectAll) for the page. */
     onMenuCommand(cb) { if (Native && Native.onMenuCommand) Native.onMenuCommand(cb); },
     /** Desktop app: drag a PNG out as a real file. Call from dragstart with bytes prepared earlier. */
-    startDragOut(name, pngBytes) { if (Native) Native.startDrag(name, pngBytes); },
+    startDragOut(name, pngBytes, iconBytes) { if (Native) Native.startDrag(name, pngBytes, iconBytes); },
     /** Installed desktop app: updates from GitHub Releases (see main.js). The browser version is
      *  always the latest, so it has none. → Promise<boolean> */
     updateSupported: Native && Native.updateSupported ? Native.updateSupported().catch(() => false) : Promise.resolve(false),
@@ -250,6 +253,9 @@
   const MAX_HISTORY = 150;
   const HISTORY_BUDGET = 512 * 1024 * 1024; // bytes of pixels kept for undo
   let dirty = false; // unsaved changes (for the close warning)
+  // Counts every change to the document (edit, undo, redo). Save notes it when it takes the picture it
+  // writes, and clears `dirty` only if nothing changed while the file was being written.
+  let edits = 0;
 
   const recOf = new WeakMap(); // canvas → its image record, shared by every snapshot
   function recordOf(c) {
@@ -300,26 +306,39 @@
     for (const l of state.layers) { s.add(l.canvas); if (l.src) s.add(l.src); }
     return s;
   }
-  /** Shrinks the newest undo step's replaced images to patches. */
+  /** Shrinks the replaced images of every undo step not packed yet to patches, newest first. It runs
+   *  in a quiet moment (scheduleCompact), not at the start of the next edit: packing a 12 MP image
+   *  takes about 60 ms, which made an edit right after another that much slower. */
+  const MAX_UNPACKED = 4; // more steps than this waiting (edits that never pause): pack before the next
   function compactHistory() {
     clearTimeout(compactHistory.timer);
-    const top = undoStack[undoStack.length - 1];
-    if (!top) return;
+    if (!undoStack.length) return;
     const live = liveCanvases(), keep = new Set();
     // Pixels kept for repeat wand clicks: let them go once their layer is gone or edited.
     releasePixels(live);
     if (lastWand && !live.has(lastWand.canvas)) lastWand = null;
     for (const s of redoStack) for (const l of s.layers) if (l.canvas.canvas) keep.add(l.canvas.canvas);
-    for (const l of top.layers) {
-      const r = l.canvas;
-      if (!r.canvas || live.has(r.canvas) || keep.has(r.canvas)) continue;
-      const cur = state.layers.find(x => x.id === l.id);
-      if (!cur || cur.canvas === r.canvas) continue; // layer was deleted: keep its full image
-      compactRecord(r, l.x, l.y, cur.canvas, cur.x, cur.y);
+    // Oldest first: each step is compared with the one after it (still whole, as it isn't packed
+    // yet), the newest with the document, so a patch holds only what its own edit changed.
+    let first = undoStack.length;
+    while (first > 0 && !undoStack[first - 1].packed) first--;
+    for (let i = first; i < undoStack.length; i++) {
+      const step = undoStack[i], after = undoStack[i + 1];
+      step.packed = true;
+      for (const l of step.layers) {
+        const r = l.canvas;
+        if (!r.canvas || live.has(r.canvas) || keep.has(r.canvas)) continue;
+        const nl = after ? after.layers.find(x => x.id === l.id) : state.layers.find(x => x.id === l.id);
+        const next = nl && (after ? nl.canvas.canvas : nl.canvas);
+        if (!next || next === r.canvas) continue; // layer was deleted: keep its full image
+        compactRecord(r, l.x, l.y, next, nl.x, nl.y);
+      }
     }
-    // Last resort: drop the oldest steps if undo still holds too many pixels.
+    // Last resort: drop the oldest steps if undo still holds too many pixels. (Only after packing:
+    // an unpacked step counts its replaced images whole.)
     while (undoStack.length > 1 && historyBytes() > HISTORY_BUDGET) undoStack.shift();
   }
+  const unpackedSteps = () => { let n = 0; for (let i = undoStack.length - 1; i >= 0 && !undoStack[i].packed; i--) n++; return n; };
   function scheduleCompact() {
     clearTimeout(compactHistory.timer);
     // Never mid-drag: an eraser stroke paints into the live canvas until the mouse is released.
@@ -330,6 +349,9 @@
     let n = 0;
     const full = c => { if (!seen.has(c) && !live.has(c)) n += c.width * c.height * 4; seen.add(c); };
     for (const s of undoStack.concat(redoStack)) {
+      // the selection it keeps: one byte per pixel of its box (each mask once; the live one is in use)
+      const m = s.sel && s.sel.mask;
+      if (m && !seen.has(m) && !(state.sel && state.sel.mask === m)) { seen.add(m); n += m.byteLength; }
       for (const l of s.layers) {
         // the original pixels a scaled layer keeps for "Original size" (often the biggest image there is)
         if (l.src) full(l.src);
@@ -371,12 +393,15 @@
     if (resized && viewFit) fitView(viewFit.capAt100); // a fitted view is fitted again (the window may have changed)
   }
   function pushHistory() {
-    compactHistory(); // the previous step is finished: shrink what it replaced
+    // The previous steps are finished; they're packed in the next quiet moment (scheduleCompact), or
+    // now if edits have come without a pause for a while, so unpacked images can't pile up.
+    if (unpackedSteps() >= MAX_UNPACKED) compactHistory();
     undoStack.push(snapshot());
     if (undoStack.length > MAX_HISTORY) undoStack.shift();
     redoStack.length = 0;
     lastNudge.key = '';
     dirty = true;
+    edits++;
   }
   function undo() {
     if (!undoStack.length) return;
@@ -384,6 +409,7 @@
     restore(undoStack.pop());
     lastNudge.key = '';
     dirty = true;
+    edits++;
     changed();
   }
   function redo() {
@@ -392,6 +418,7 @@
     restore(redoStack.pop());
     lastNudge.key = '';
     dirty = true;
+    edits++;
     changed();
   }
 
@@ -494,18 +521,23 @@
     h = Math.max(1, Math.round(h));
     if (!l.src) l.src = l.canvas;
     l.canvas = w === l.src.width && h === l.src.height ? l.src : resample(l.src, w, h);
+    l.atFull = false; // (a size of its own: Original size's mark for the host no longer applies)
     l.x = Math.round(x);
     l.y = Math.round(y);
   }
   const isScaled = l => !!(l && l.src && l.canvas !== l.src);
+  /** In a host, a layer can be at another size there than its pixels (the Figma plugin: an image
+   *  Figma shows smaller or larger than 100%). `l.hostFull` { w, h } is its 100% there; Original size
+   *  then marks it (`l.atFull`, undoable) and the host resizes it on Done. Its pixels don't change. */
+  const hostResizable = l => !!(l && l.hostFull && !l.atFull);
   function originalSize() {
-    const ls = state.layers.filter(l => state.selected.has(l.id) && isScaled(l));
+    const ls = state.layers.filter(l => state.selected.has(l.id) && (isScaled(l) || hostResizable(l)));
     if (!ls.length) { toast('Already at original size'); return; }
     pushHistory();
-    for (const l of ls) l.canvas = l.src;
+    for (const l of ls) { if (isScaled(l)) l.canvas = l.src; if (hostResizable(l)) l.atFull = true; }
     changed();
     const l = ls[ls.length - 1];
-    toast(`Original size ${l.canvas.width} × ${l.canvas.height}`);
+    toast(l.atFull ? `Original size ${l.hostFull.w} × ${l.hostFull.h} on Done` : `Original size ${l.canvas.width} × ${l.canvas.height}`);
   }
 
   /** Gives the layer a fresh canvas that covers `rect` (copy-on-write). */
@@ -527,6 +559,8 @@
   /* ======================================================================
    * Commands
    * ==================================================================== */
+  // An image past the browser's canvas limit (pixels.js tooLarge): refused, the document unchanged
+  const TOO_LARGE = 'Too large to open';
   function toast(msg) {
     const t = $('#toast');
     t.textContent = msg;
@@ -548,7 +582,9 @@
   /** A host opens several layers as the document (the Figma plugin: each selected Figma layer as a
    *  bitmap): an artboard of w × h and layers bottom → top, { canvas, name, x, y, w?, h?, visible? }.
    *  A layer shown at another size (w, h) keeps its original pixels (non-destructive scaling, as
-   *  after resizing it in Cutout: Original size brings them back). No undo step, nothing unsaved. */
+   *  after resizing it in Cutout: Original size brings them back). `hostFull` { w, h }: the layer's
+   *  100% in the host, when the host shows it at another size (see hostResizable). `object`: the layer
+   *  is a picture of the host's own object (see flattenOne). No undo step. */
   function openLayersDocument(w, h, items) {
     state.layers = [];
     state.selected.clear();
@@ -559,6 +595,8 @@
     for (const it of items) {
       const l = newLayer(it.canvas, Math.round(it.x), Math.round(it.y), it.name);
       if (it.w && it.h && (Math.round(it.w) !== it.canvas.width || Math.round(it.h) !== it.canvas.height)) resizeLayer(l, it.x, it.y, it.w, it.h);
+      if (it.hostFull) l.hostFull = { w: Math.round(it.hostFull.w), h: Math.round(it.hostFull.h) };
+      if (it.object) l.hostObject = true; // (a picture of the host's own object: see flattenOne)
       if (it.visible === false) l.visible = false;
       state.layers.push(l);
       out.push(l);
@@ -672,11 +710,13 @@
     const failMsg = fmtKeys('Some features aren’t supported. Use Copy as PNG (Ctrl+Shift+C)');
     let figma;
     try { figma = await loadFigma(); } catch (_) { toast(failMsg); return; }
-    const busy = setTimeout(() => toast('Pasting from Figma…'), 400);
+    // Drawing a big board keeps the window busy, so a timer could never show this: it shows at once,
+    // and the drawing waits for the next frame (or 100 ms, if the window draws no frames) so it's on screen
+    toast('Pasting from Figma…');
+    await new Promise(ok => { requestAnimationFrame(() => setTimeout(ok)); setTimeout(ok, 100); });
     let result;
     try { result = await figma.render(html, { scale: 1 }); }
     catch (e) { result = null; console.warn('Figma paste:', e); }
-    clearTimeout(busy);
     if (!result || !result.canvas) {
       if (result && result.unsupported && result.unsupported.length) console.warn('Figma paste, not supported:', result.unsupported.join(', '));
       toast(result && result.reason === 'images' ? fmtKeys('Couldn’t load the images. Copy again, or use Copy as PNG (Ctrl+Shift+C)') : failMsg);
@@ -720,6 +760,7 @@
     if (!/\sxmlns\s*=/i.test(tag)) tag = tag.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
     tag = tag.replace(/^<svg\b/i, `<svg width="${w}" height="${h}"`);
     const markup = svg.slice(0, m.index) + tag + svg.slice(m.index + m[0].length);
+    if (tooLarge(w * scale, h * scale)) throw Object.assign(new Error('Image too large'), { tooLarge: true });
     const url = URL.createObjectURL(new Blob([markup], { type: 'image/svg+xml' }));
     try {
       const img = new Image();
@@ -744,8 +785,8 @@
     if (svg) {
       try {
         pasteCanvas(await svgToCanvas(svg, 1), 'Pasted SVG');
-      } catch (_) {
-        toast('Couldn’t read the SVG');
+      } catch (e) {
+        toast(e && e.tooLarge ? TOO_LARGE : 'Couldn’t read the SVG');
       }
       return true;
     }
@@ -760,7 +801,7 @@
     try { clip = await Platform.readClipboard(); }
     catch (_) { toast(fmtKeys('Press Ctrl+V to paste')); return; }
     if (clip.image) {
-      try { pasteCanvas(await blobToCanvas(clip.image, incomingSpace)); } catch (_) { toast('Couldn’t read the image'); }
+      try { pasteCanvas(await blobToCanvas(clip.image, incomingSpace)); } catch (e) { toast(e && e.tooLarge ? TOO_LARGE : 'Couldn’t read the image'); }
       return;
     }
     await pasteText(clip.text, clip.html);
@@ -781,8 +822,8 @@
         const at = dropAt && !first ? { x: Math.round(dropAt.x - c.width / 2), y: Math.round(dropAt.y - c.height / 2) } : null;
         addImageLayer(c, name, at);
         if (first) docName = name; // first image names the document
-      } catch (_) {
-        toast(`Couldn't open ${f.name}`);
+      } catch (e) {
+        toast(e && e.tooLarge ? TOO_LARGE : `Couldn't open ${f.name}`);
       }
     }
   }
@@ -798,6 +839,7 @@
     } else if (state.selected.size) {
       const ls = state.layers.filter(l => state.selected.has(l.id) && l.visible);
       const r = ls.reduce((u, l) => rectUnion(u, layerRect(l)), null);
+      if (r && tooLarge(r.w, r.h)) { toast('Too large to copy'); return; } // (the layers' combined box)
       if (r) clip = { canvas: composite(r, { ids: state.selected }), x: r.x, y: r.y };
       source = 'layers';
     } else if (state.layers.length) {
@@ -925,6 +967,7 @@
       const w = l.canvas.width, h = l.canvas.height;
       if (l.src && l.src === l.canvas) { l.canvas = l.src = tf(l.canvas); }
       else { l.canvas = tf(l.canvas); if (l.src) l.src = tf(l.src); } // keep Original size working
+      if (rot && l.hostFull) l.hostFull = { w: l.hostFull.h, h: l.hostFull.w }; // (its 100% in the host turns with it)
       if (rot) { l.x = Math.round(l.x + (w - h) / 2); l.y = Math.round(l.y + (h - w) / 2); }
     }
     changed();
@@ -952,23 +995,39 @@
     saveCanvasAs(clip.canvas, `${docName}-selection`);
   }
 
+  /** In a host, one layer that is a picture of the host's own object (a text, a shape, a sticky):
+   *  Flatten marks it (`l.flattened`, undoable), so the host puts it back as an image even with its
+   *  pixels unchanged, as Fireworks' Flatten Selection turns a vector into a bitmap. Without a host
+   *  every layer is already pixels, so Flatten needs two or more there; on one that is already a
+   *  bitmap (a photo, a flattened object, any layer in the app) it says so. */
+  const flattenOne = () => {
+    if (!Host || state.selected.size !== 1) return null;
+    const l = state.layers.find(x => state.selected.has(x.id));
+    return l && l.hostObject && !l.flattened && l.visible ? l : null;
+  };
   /** Flatten (Ctrl+E, as in Figma; Fireworks' Flatten Selection): the selected layers become one
    *  bitmap layer, looking the same, in the place of the topmost. Hidden ones are left as they are. */
   function flattenSelected() {
     const picked = state.layers.filter(l => state.selected.has(l.id));
+    const one = flattenOne();
+    if (one) { pushHistory(); one.flattened = true; changed(); toast('Flattened'); return; }
+    if (picked.length === 1) { const l = picked[0]; toast(Host && l.hostObject && !l.flattened && !l.visible ? 'The layer is hidden' : 'Already an image'); return; }
     if (picked.length < 2) { toast('Select two or more layers'); return; }
     const shown = picked.filter(l => l.visible);
     if (shown.length < 2) { toast(shown.length ? 'Only one of them is visible' : 'The layers are hidden'); return; }
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const l of shown) { x0 = Math.min(x0, l.x); y0 = Math.min(y0, l.y); x1 = Math.max(x1, l.x + l.canvas.width); y1 = Math.max(y1, l.y + l.canvas.height); }
     const rect = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    if (tooLarge(rect.w, rect.h)) { toast('Too large to flatten'); return; }
     const c = composite(rect, { ids: new Set(shown.map(l => l.id)) }), t = trimmed(c);
     pushHistory();
     const top = shown[shown.length - 1];
     const n = t ? newLayer(t.canvas, rect.x + t.dx, rect.y + t.dy, top.name) : newLayer(c, rect.x, rect.y, top.name);
     insertAbove(n, top.id);
+    n.mergedFrom = shown.flatMap(l => l.mergedFrom || [l.id]); // (the layers it was made of: a host joins their links to it)
     for (const l of shown) removeLayer(l.id);
     selectOnly(n.id);
+    toast('Flattened');
     changed();
   }
 
@@ -1038,8 +1097,10 @@
 
   /* ---------- Smart fill: fill from the surroundings (content-aware fill, cutout/fill.js)
    * Fills the selection with patches copied from around it, so backgrounds, gradients and
-   * texture continue through. Runs in a background worker so the window stays responsive. */
+   * texture continue through. Runs in a background worker so the window stays responsive; Esc
+   * stops it (the worker is stopped, nothing changes, and the next fill starts a fresh one). */
   let fillBusy = false;
+  const FILLING = 'Filling… Esc to cancel';
   // Start the worker shortly after launch and run two tiny fills (one smooth, one patch-based)
   // so the first real Smart fill doesn't pay for starting and warming it up.
   (window.requestIdleCallback || (f => setTimeout(f, 1500)))(async () => {
@@ -1060,16 +1121,17 @@
     if (hiddenLayer(l)) return;
     const r = rectIntersect(layerRect(l), sel);
     if (!r) { toast('Selection is outside the layer'); return; }
-    if (fillBusy) { toast('Still filling…'); return; }
+    if (fillBusy) { toast(FILLING); return; }
     // The selection plus a margin of surroundings to copy from.
     const { rect: c, data: id, mask, n } = smartFillRegion(l, sel, r);
     if (!n) { toast('Selection is empty'); return; }
     fillBusy = true;
-    const before = l.canvas, slow = setTimeout(() => toast('Filling…'), 300);
+    const before = l.canvas, slow = setTimeout(() => toast(FILLING), 300);
     let res;
     try { res = await runPatchFill(id.data, c.w, c.h, mask); }
     finally { clearTimeout(slow); fillBusy = false; }
-    if ($('#toast').textContent === 'Filling…') $('#toast').classList.remove('show');
+    if ($('#toast').textContent === FILLING) $('#toast').classList.remove('show');
+    if (res.canceled) { toast('Smart fill canceled'); return; }
     if (!res.ok) { toast('Not enough surroundings to fill from'); return; }
     if (getLayer(l.id) !== l || l.canvas !== before) { toast('The layer changed, so nothing was filled'); return; }
     pushHistory();
@@ -1113,7 +1175,7 @@
   }
 
   function selectAll() {
-    if (state.tool === 'pointer' || state.tool === 'hand') {
+    if (state.tool === 'pointer') {
       state.selected = new Set(state.layers.map(l => l.id));
       state.active = state.layers.length ? state.layers[state.layers.length - 1].id : null;
     } else {
@@ -1153,273 +1215,24 @@
     const m2 = new Uint8Array(r.w * r.h);
     for (let y = 0; y < r.h; y++) for (let x = 0; x < r.w; x++) m2[y * r.w + x] = mask[(y + y0) * w + x + x0];
     state.sel = selNormalize({ ...r, mask: m2, matte: s.matte });
-    lastShrink = { sel: state.sel, canvases: state.layers.map(l => l.canvas) };
+    lastShrink = shrinkMark();
     changed();
   }
 
   /** The object inside a selection on a plain background (used by Shrink to content, Straighten
-   *  and Clear corners). Returns { w, h, mask, d (the pixels), bg, tol, isObject(i), x0, y0, x1, y1 }
-   *  in selection coordinates, or a message to show. */
-  function findObject(s, { edgeLines = true, paper = null } = {}) {
-    const { w, h, mask } = s, d = ctx2d(composite(s)).getImageData(0, 0, w, h).data;
-    // Background samples (colors): the selection's edge, a ring 10 px in (past a scanner line right
-    // on the edge), and a thin ring just outside (so a selection that already hugs the object still
-    // sees the paper around it).
-    const smp = [];
-    const take = (a, o) => smp.push(a[o], a[o + 1], a[o + 2], a[o + 3]);
-    let edgeN = 0;
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      if (mask[i] && (x === 0 || y === 0 || x === w - 1 || y === h - 1 || !mask[i - 1] || !mask[i + 1] || !mask[i - w] || !mask[i + w])) { take(d, i * 4); edgeN++; }
-    }
-    if (edgeN < 8) return 'Selection is too small';
-    // rings 10 and 20 px in (when the selection is the whole scan, its edge is all scanner line)
-    const whole = s.x <= 0 && s.y <= 0 && s.x + w >= state.artboard.w && s.y + h >= state.artboard.h;
-    for (const k of whole ? [10, 20] : [10]) if (w > 4 * k && h > 4 * k) {
-      for (let x = k; x < w - k; x++) for (const y of [k, h - 1 - k]) if (mask[y * w + x]) take(d, (y * w + x) * 4);
-      for (let y = k + 1; y < h - 1 - k; y++) for (const x of [k, w - 1 - k]) if (mask[y * w + x]) take(d, (y * w + x) * 4);
-    }
-    const P = 3, O = { x: s.x - P, y: s.y - P, w: w + 2 * P, h: h + 2 * P }, od = ctx2d(composite(O)).getImageData(0, 0, O.w, O.h).data;
-    for (let y = 0; y < O.h; y++) for (let x = 0; x < O.w; x++) {
-      if (x >= P && y >= P && x < P + w && y < P + h) continue;
-      const o = (y * O.w + x) * 4; if (od[o + 3]) take(od, o);
-    }
-    // background = the shade most samples are close to (not the average: an edge can run along a
-    // scanner's dark line for a long way), and how much the samples near it vary
-    const near = (col, a, o) => Math.max(Math.abs(a[o] - col[0]), Math.abs(a[o + 1] - col[1]), Math.abs(a[o + 2] - col[2]), Math.abs(a[o + 3] - col[3]));
-    const bins = new Map();
-    for (let o = 0; o < smp.length; o += 4) {
-      const k = ((smp[o] >> 4) << 12) | ((smp[o + 1] >> 4) << 8) | ((smp[o + 2] >> 4) << 4) | (smp[o + 3] >> 4), b = bins.get(k) || { n: 0, c: [0, 0, 0, 0] };
-      b.n++; for (let c = 0; c < 4; c++) b.c[c] += smp[o + c]; bins.set(k, b);
-    }
-    let bg = null, bestN = -1;
-    for (const b of [...bins.values()].sort((a, b) => b.n - a.n).slice(0, 4)) {
-      const col = b.c.map(v => v / b.n); let n = 0;
-      for (let o = 0; o < smp.length; o += 4) if (near(col, smp, o) <= 8) n++; // tight: paper and a light gray line stay apart
-      if (n > bestN) { bestN = n; bg = col; }
-    }
-    if (paper) { // the caller knows the paper's color (e.g. read from the corners of a cropped card)
-      bg = paper;
-    }
-    const dev = i => near(bg, d, i * 4);
-    const noise = []; for (let o = 0; o < smp.length; o += 4) { const v = near(bg, smp, o); if (v <= 16) noise.push(v); }
-    noise.sort((a, b) => a - b);
-    const tol = Math.min(40, Math.max(12, (noise[Math.floor(noise.length * 0.9)] || 0) * 1.5 + 6));
-    const fg = new Uint8Array(w * h);
-    // On opaque paper, mostly transparent pixels are never the object (the corners Straighten
-    // leaves, and their soft edges), and the rest is judged by color. On a transparent background,
-    // anything visible enough is.
-    const devRGB = i => Math.max(Math.abs(d[i * 4] - bg[0]), Math.abs(d[i * 4 + 1] - bg[1]), Math.abs(d[i * 4 + 2] - bg[2]));
-    if (bg[3] >= 128) { for (let i = 0; i < w * h; i++) if (mask[i] && d[i * 4 + 3] >= 128 && devRGB(i) > tol) fg[i] = 1; }
-    else for (let i = 0; i < w * h; i++) if (mask[i] && d[i * 4 + 3] >= 16 && dev(i) > tol) fg[i] = 1;
-    // Scanner edges sit on the image's edges and wobble, fade and have gaps. Where the selection
-    // reaches an edge of the image, peel rows/columns off that side while they're mostly not
-    // background; stop at the first one that isn't.
-    const A = state.artboard, xs = new Set([0, A.w]), ys = new Set([0, A.h]);
-    for (const l of state.layers) if (l.visible) { xs.add(l.x); xs.add(l.x + l.canvas.width); ys.add(l.y); ys.add(l.y + l.canvas.height); }
-    // Then a gentler pass for the line's faint, ragged tail: keep peeling while a little is left,
-    // and stop as soon as it jumps up again (that's the object).
-    const peelBits = new Uint8Array(w * h); // pixels peeled off as edge lines, per side (r0 1, r1 2, c0 4, c1 8)
-    const peel = (rows, fromEnd) => {
-      const len = rows ? h : w, span = rows ? w : h, bit = rows ? (fromEnd ? 2 : 1) : (fromEnd ? 8 : 4);
-      let strong = true, prev = 1;
-      const undo = [], covs = []; // what was peeled per row, in case part of it is the object
-      for (let k = 0; k < Math.min(32, len >> 2); k++) {
-        const a = fromEnd ? len - 1 - k : k; let n = 0, m = 0;
-        for (let b = 0; b < span; b++) { const i = rows ? a * w + b : b * w + a; m += mask[i]; n += fg[i]; }
-        if (!m) break;
-        const cov = n / m;
-        if (strong && cov < 0.5) { if (k === 0) break; strong = false; }
-        // A line is at most ~12 px thick: still mostly "object" deeper than that means the object
-        // starts right after the line (or touches the edge itself). Keep the leading rows that look
-        // like the first one (the line), give back the rest.
-        if (strong && k >= 12) {
-          let j = 0; while (j < covs.length && covs[j] >= covs[0] - 0.15) j++;
-          for (let t = j <= 12 && j < covs.length ? j : 0; t < undo.length; t++) for (const i of undo[t]) { fg[i] = 1; peelBits[i] &= ~bit; }
-          return;
-        }
-        if (!strong && (cov < 0.02 || cov > prev * 1.5 + 0.05)) break;
-        const row = [];
-        for (let b = 0; b < span; b++) { const i = rows ? a * w + b : b * w + a; if (fg[i]) { row.push(i); fg[i] = 0; peelBits[i] |= bit; } }
-        undo.push(row); covs.push(cov);
-        prev = cov;
-      }
-    };
-    const nearEdge = (set, v) => [...set].some(e => Math.abs(e - v) <= 16); // on or just inside it
-    // An object in the scan's corner covers the edge lines there, so a line can run along only part
-    // of a side. Along such a side, thin bands that hug it (at most 16 px deep) for a long stretch are
-    // lines too; the object itself is deeper than that.
-    const lineAt = {}; // per side: where along it a line was found
-    const lineBits = new Uint8Array(w * h); // pixels taken as edge lines, per side (r0 1, r1 2, c0 4, c1 8)
-    const hugging = (rows, fromEnd) => {
-      const along = rows ? w : h, depth = rows ? h : w, mark = lineAt[(rows ? 'r' : 'c') + (fromEnd ? 1 : 0)] = new Uint8Array(along);
-      const bit = rows ? (fromEnd ? 2 : 1) : (fromEnd ? 8 : 4);
-      const at = (p, k) => { const a = fromEnd ? depth - 1 - k : k; return rows ? a * w + p : p * w + a; };
-      const st = new Int32Array(along).fill(-1), ln = new Int32Array(along);
-      for (let p = 0; p < along; p++) {
-        let k = 0; while (k < 6 && k < depth && !fg[at(p, k)]) k++;
-        if (k >= 6 || k >= depth) continue;
-        const start = k; while (k < depth && fg[at(p, k)] && k - start <= 16) k++;
-        if (k - start <= 16) { st[p] = start; ln[p] = k - start; }
-      }
-      // stretches of such bands (short gaps allowed); long ones are lines
-      for (let p = 0; p < along;) {
-        if (st[p] < 0) { p++; continue; }
-        let q = p, gap = 0, n = 0;
-        while (q < along && gap <= 4) { if (st[q] >= 0) { n++; gap = 0; } else gap++; q++; }
-        // (a short stretch counts too when it runs off the end of the selection: the line goes on)
-        if (n >= 40 || ((p === 0 || q >= along) && n >= 8)) for (let t = p; t < q; t++) if (st[t] >= 0) { mark[t] = 1; for (let k = st[t]; k < st[t] + ln[t]; k++) { const i = at(t, k); fg[i] = 0; lineBits[i] |= bit; } }
-        p = q;
-      }
-    };
-    // (not after cropping to the object: then its own outline is on the image edge)
-    if (edgeLines && nearEdge(ys, s.y)) { peel(true, false); hugging(true, false); }
-    if (edgeLines && nearEdge(ys, s.y + h)) { peel(true, true); hugging(true, true); }
-    if (edgeLines && nearEdge(xs, s.x)) { peel(false, false); hugging(false, false); }
-    if (edgeLines && nearEdge(xs, s.x + w)) { peel(false, true); hugging(false, true); }
-    // pieces of the object; specks and thin slivers are dropped
-    const pieceOf = new Int32Array(w * h).fill(-1), stack = new Int32Array(w * h);
-    let x0 = w, y0 = h, x1 = -1, y1 = -1; const pieces = [];
-    for (let i0 = 0; i0 < w * h; i0++) {
-      if (!fg[i0] || pieceOf[i0] >= 0) continue;
-      let top = 0, area = 0, bx0 = w, by0 = h, bx1 = -1, by1 = -1; const id = pieces.length;
-      stack[top++] = i0; pieceOf[i0] = id;
-      while (top) {
-        const i = stack[--top], x = i % w, y = (i / w) | 0; area++;
-        if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
-        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx, yy = y + dy, j = yy * w + xx;
-          if (xx >= 0 && yy >= 0 && xx < w && yy < h && fg[j] && pieceOf[j] < 0) { pieceOf[j] = id; stack[top++] = j; }
-        }
-      }
-      pieces.push({ area, bx0, by0, bx1, by1, keep: area >= 12 && Math.min(bx1 - bx0, by1 - by0) + 1 >= 4 });
-    }
-    // Leftovers of an edge line: a piece hugging a side where a line was found, next to or along
-    // that line, is part of it (e.g. the scan's corner, where the top and side lines meet and the
-    // band is a little deeper than the line cleanup takes). Never the object's biggest piece.
-    const maxArea = pieces.reduce((m, p) => Math.max(m, p.area), 0), D = 24;
-    const alongLine = (mark, a0, a1) => { if (!mark) return false; for (let t = Math.max(0, a0 - 16); t <= Math.min(mark.length - 1, a1 + 16); t++) if (mark[t]) return true; return false; };
-    for (const p of pieces) {
-      if (!p.keep || p.area === maxArea) continue;
-      if ((p.by1 < D && alongLine(lineAt.r0, p.bx0, p.bx1)) || (p.by0 >= h - D && alongLine(lineAt.r1, p.bx0, p.bx1)) ||
-          (p.bx1 < D && alongLine(lineAt.c0, p.by0, p.by1)) || (p.bx0 >= w - D && alongLine(lineAt.c1, p.by0, p.by1))) { p.keep = false; p.line = true; }
-    }
-    // dust is judged against the object: pieces far smaller than the biggest one don't count
-    // (on a big scan a speck can be dozens of pixels)
-    const biggest = pieces.reduce((m, p) => Math.max(m, p.keep ? p.area : 0), 0);
-    for (const p of pieces) if (p.keep) p.keep = p.area >= Math.max(12, biggest * 0.002);
-    // ...but small pieces close together are content, not dust: the letters of a word and lines of
-    // text (each letter is its own small piece, tiny next to a banner in a UI screenshot), and a faint
-    // card border, which breaks into thin straight pieces at its rounded corners. Dropped pieces within
-    // 14 px of each other form groups; a group of 3 or more counts when it sits next to what is already
-    // kept (within 24 px, growing as groups join): text and borders belong to the content around them,
-    // while lint or a broken hair out on a scan's paper doesn't (it stretched the box in a first try).
-    // Scattered specks stay dust, and leftovers of an edge line are never brought back.
-    const cand = pieces.filter(p => !p.keep && !p.line && p.area >= 3), G = 14;
-    if (cand.length > 1 && cand.length <= 20000) {
-      const up = cand.map((_, k) => k), find = k => { while (up[k] !== k) k = up[k] = up[up[k]]; return k; };
-      const cell = 32, grid = new Map(), key = (cx, cy) => cx * 65536 + cy;
-      cand.forEach((p, k) => {
-        for (let cx = Math.floor((p.bx0 - G) / cell); cx <= Math.floor((p.bx1 + G) / cell); cx++)
-          for (let cy = Math.floor((p.by0 - G) / cell); cy <= Math.floor((p.by1 + G) / cell); cy++) {
-            const list = grid.get(key(cx, cy));
-            if (list) for (const j of list) {
-              const q = cand[j];
-              if (p.bx0 - q.bx1 <= G && q.bx0 - p.bx1 <= G && p.by0 - q.by1 <= G && q.by0 - p.by1 <= G) up[find(j)] = find(k);
-            }
-          }
-        for (let cx = Math.floor(p.bx0 / cell); cx <= Math.floor(p.bx1 / cell); cx++)
-          for (let cy = Math.floor(p.by0 / cell); cy <= Math.floor(p.by1 / cell); cy++) {
-            const kk = key(cx, cy); (grid.get(kk) || grid.set(kk, []).get(kk)).push(k);
-          }
-      });
-      const groups = new Map();
-      cand.forEach((p, k) => {
-        const r = find(k), g = groups.get(r) || { n: 0, area: 0, bx0: w, by0: h, bx1: -1, by1: -1, list: [] };
-        g.n++; g.area += p.area; g.list.push(p);
-        g.bx0 = Math.min(g.bx0, p.bx0); g.by0 = Math.min(g.by0, p.by0); g.bx1 = Math.max(g.bx1, p.bx1); g.by1 = Math.max(g.by1, p.by1);
-        groups.set(r, g);
-      });
-      const K = { x0: w, y0: h, x1: -1, y1: -1 }, grow = b => { K.x0 = Math.min(K.x0, b.bx0); K.y0 = Math.min(K.y0, b.by0); K.x1 = Math.max(K.x1, b.bx1); K.y1 = Math.max(K.y1, b.by1); };
-      for (const p of pieces) if (p.keep) grow(p);
-      const NEAR = 24, left = [...groups.values()].filter(g => g.n >= 3 && g.area >= 40);
-      for (let added = K.x1 >= 0; added;) {
-        added = false;
-        for (let t = left.length - 1; t >= 0; t--) {
-          const g = left[t];
-          if (g.bx0 - K.x1 <= NEAR && K.x0 - g.bx1 <= NEAR && g.by0 - K.y1 <= NEAR && K.y0 - g.by1 <= NEAR) {
-            for (const p of g.list) p.keep = true;
-            grow(g); left.splice(t, 1); added = true;
-          }
-        }
-      }
-    }
-    for (const p of pieces) if (p.keep) { x0 = Math.min(x0, p.bx0); y0 = Math.min(y0, p.by0); x1 = Math.max(x1, p.bx1); y1 = Math.max(y1, p.by1); }
-    if (x1 < 0) return 'Nothing stands out from the background';
-    // An edge line that runs along a side everywhere except where the object is: the object covers
-    // it, so the object reaches that side (its strip there can be as white as the paper).
-    const covers = (mark, a0, a1) => {
-      if (!mark) return false; let inside = 0, outside = 0;
-      for (let p = 0; p < mark.length; p++) if (mark[p]) { if (p >= a0 && p <= a1) inside++; else outside++; }
-      return outside >= 8 && inside <= (a1 - a0 + 1) * 0.05;
-    };
-    if (y0 > 0 && y0 <= 64 && covers(lineAt.r0, x0, x1)) y0 = 0;
-    if (y1 < h - 1 && y1 >= h - 65 && covers(lineAt.r1, x0, x1)) y1 = h - 1;
-    if (x0 > 0 && x0 <= 64 && covers(lineAt.c0, y0, y1)) x0 = 0;
-    if (x1 < w - 1 && x1 >= w - 65 && covers(lineAt.c1, y0, y1)) x1 = w - 1;
-    const isObject = i => pieceOf[i] >= 0 && pieces[pieceOf[i]].keep;
-    // A band taken as an edge line that touches the object (a card's corner pressed against the
-    // scanner's dark edge, or the card's own outline close to the edge) took a bit of the object
-    // with it: in the rows where it touches, the object reaches as far as the band does.
-    let nx0 = x0, ny0 = y0, nx1 = x1, ny1 = y1;
-    for (let i = 0; i < w * h; i++) {
-      const bits = lineBits[i];
-      if (!bits) continue;
-      const x = i % w, y = (i / w) | 0;
-      let near = false;
-      for (let dy = -1; dy <= 1 && !near; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const xx = x + dx, yy = y + dy;
-        if (xx >= x0 && yy >= y0 && xx <= x1 && yy <= y1 && isObject(yy * w + xx)) { near = true; break; }
-      }
-      if (!near) continue;
-      if (bits & 4) for (let k = 0; k < nx0; k++) if (lineBits[y * w + k] & 4) { nx0 = k; break; }
-      if (bits & 8) for (let k = w - 1; k > nx1; k--) if (lineBits[y * w + k] & 8) { nx1 = k; break; }
-      if (bits & 1) for (let k = 0; k < ny0; k++) if (lineBits[k * w + x] & 1) { ny0 = k; break; }
-      if (bits & 2) for (let k = h - 1; k > ny1; k--) if (lineBits[k * w + x] & 2) { ny1 = k; break; }
-    }
-    // A peeled line beside the object for only a short stretch (at most 15% of the object's side,
-    // e.g. a scanner edge that starts just at a card's corner) where they touch: there the corner
-    // and the line can't be told apart, so keep both. A line along the object's whole side is
-    // clearly separate from it and stays out.
-    const touchAt = { 1: new Set(), 2: new Set(), 4: new Set(), 8: new Set() };
-    for (let i = 0; i < w * h; i++) {
-      const bits = peelBits[i];
-      if (!bits) continue;
-      const x = i % w, y = (i / w) | 0;
-      let near = false;
-      for (let dy = -1; dy <= 1 && !near; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const xx = x + dx, yy = y + dy;
-        if (xx >= x0 && yy >= y0 && xx <= x1 && yy <= y1 && isObject(yy * w + xx)) { near = true; break; }
-      }
-      if (near) for (const b of [1, 2, 4, 8]) if (bits & b) touchAt[b].add(b <= 2 ? x : y);
-    }
-    for (const b of [1, 2, 4, 8]) {
-      const t = touchAt[b];
-      if (!t.size) continue;
-      // how far the line runs alongside the object (rows or columns of the object's side with line in them)
-      let len = 0, side = 0;
-      if (b >= 4) { for (let y = y0; y <= y1; y++) { side++; for (let k = 0; k < w; k++) if (peelBits[y * w + k] & b) { len++; break; } } }
-      else { for (let x = x0; x <= x1; x++) { side++; for (let k = 0; k < h; k++) if (peelBits[k * w + x] & b) { len++; break; } } }
-      if (len > side * 0.15) continue;
-      for (const p of t) {
-        if (b === 4) { for (let k = 0; k < nx0; k++) if (peelBits[p * w + k] & 4) { nx0 = k; break; } }
-        else if (b === 8) { for (let k = w - 1; k > nx1; k--) if (peelBits[p * w + k] & 8) { nx1 = k; break; } }
-        else if (b === 1) { for (let k = 0; k < ny0; k++) if (peelBits[k * w + p] & 1) { ny0 = k; break; } }
-        else { for (let k = h - 1; k > ny1; k--) if (peelBits[k * w + p] & 2) { ny1 = k; break; } }
-      }
-    }
-    x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
-    return { w, h, mask, d, bg, tol, isObject, x0, y0, x1, y1 };
+   *  and Clear corners): cutout/scan.js does the finding, on what you see there (all visible layers)
+   *  plus a thin ring around it, the artboard's size and the visible layers' edges. Returns
+   *  { w, h, mask, d (the pixels), bg, tol, isObject(i), x0, y0, x1, y1 } in selection coordinates,
+   *  or a message to show. */
+  function findObject(s, opts) {
+    const P = Scan.MARGIN, A = state.artboard, O = { x: s.x - P, y: s.y - P, w: s.w + 2 * P, h: s.h + 2 * P }, xs = [], ys = [];
+    for (const l of state.layers) if (l.visible) { xs.push(l.x, l.x + l.canvas.width); ys.push(l.y, l.y + l.canvas.height); }
+    return Scan.findObject({
+      x: s.x, y: s.y, w: s.w, h: s.h, mask: s.mask,
+      data: ctx2d(composite(s)).getImageData(0, 0, s.w, s.h).data,
+      outer: ctx2d(composite(O)).getImageData(0, 0, O.w, O.h).data,
+      artboard: { w: A.w, h: A.h }, xs, ys,
+    }, opts);
   }
   /** Straighten: levels a slightly crooked scan. Finds the object (as Shrink to content does) in
    *  the selection, or in the whole active layer, takes the tilt of the smallest rectangle around
@@ -1439,30 +1252,7 @@
     }
     const o = findObject(s);
     if (typeof o === 'string') { toast(o); return; }
-    // the outline: each row's outermost object pixels (their corners), then the convex hull
-    const pts = [];
-    for (let y = o.y0; y <= o.y1; y++) {
-      let a = -1, b = -1;
-      for (let x = o.x0; x <= o.x1; x++) if (o.isObject(y * o.w + x)) { if (a < 0) a = x; b = x; }
-      if (a >= 0) pts.push([a, y], [a, y + 1], [b + 1, y], [b + 1, y + 1]);
-    }
-    pts.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
-    const cross = (O, A, B) => (A[0] - O[0]) * (B[1] - O[1]) - (A[1] - O[1]) * (B[0] - O[0]);
-    const lower = [], upper = [];
-    for (const p of pts) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop(); lower.push(p); }
-    for (let k = pts.length - 1; k >= 0; k--) { const p = pts[k]; while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop(); upper.push(p); }
-    const hull = lower.slice(0, -1).concat(upper.slice(0, -1));
-    // the smallest rectangle around it has one side along a hull edge: try each edge's angle
-    let best = Infinity, angle = 0;
-    for (let k = 0; k < hull.length; k++) {
-      const p = hull[k], q = hull[(k + 1) % hull.length], t = Math.atan2(q[1] - p[1], q[0] - p[0]);
-      const c = Math.cos(t), sn = Math.sin(t); let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
-      for (const [x, y] of hull) { const u = x * c + y * sn, v = -x * sn + y * c; if (u < a0) a0 = u; if (u > a1) a1 = u; if (v < b0) b0 = v; if (v > b1) b1 = v; }
-      const area = (a1 - a0) * (b1 - b0);
-      if (area < best - 1e-6) { best = area; angle = t; }
-    }
-    while (angle > Math.PI / 4) angle -= Math.PI / 2;
-    while (angle <= -Math.PI / 4) angle += Math.PI / 2;
+    const angle = Scan.tiltOf(o);
     const deg = angle * 180 / Math.PI;
     if (Math.abs(deg) < 0.05) { toast('Already straight'); return; }
     if (Math.abs(deg) > 10) { toast('Too crooked to straighten'); return; }
@@ -1485,7 +1275,7 @@
       const o2 = loose && findObject(selFromRect(loose));
       if (o2 && typeof o2 !== 'string') {
         state.sel = selFromRect({ x: loose.x + o2.x0, y: loose.y + o2.y0, w: o2.x1 - o2.x0 + 1, h: o2.y1 - o2.y0 + 1 });
-        lastShrink = { sel: state.sel, canvases: state.layers.map(x => x.canvas) };
+        lastShrink = shrinkMark();
       }
     }
     changed();
@@ -1513,97 +1303,12 @@
     const cropped = !state.sel || (s.x <= 0 && s.y <= 0 && s.x + s.w >= state.artboard.w && s.y + s.h >= state.artboard.h);
     // Cropped to the object already: the area is mostly object, so its edge would read the object's
     // color as the background. The paper is in the area's corners (outside the rounded corners).
-    let paper = null;
-    if (cropped) {
-      const pick = [];
-      for (const [cx, cy] of [[0, 0], [s.w - 1, 0], [0, s.h - 1], [s.w - 1, s.h - 1]]) for (let b = 0; b < 4; b++) for (let a = 0; a < 4; a++) {
-        const x = cx === 0 ? a : cx - a, y = cy === 0 ? b : cy - b; pick.push([s.x + x, s.y + y]);
-      }
-      const cd = ctx2d(composite(s)).getImageData(0, 0, s.w, s.h).data, cols = [];
-      for (const [x, y] of pick) { const o = ((y - s.y) * s.w + x - s.x) * 4; if (cd[o + 3] >= 128) cols.push([cd[o], cd[o + 1], cd[o + 2], 255]); }
-      if (cols.length >= 12) { // the shade most of them are close to
-        let best = null, bestN = -1;
-        for (const c of cols) { const n = cols.filter(q => Math.max(Math.abs(q[0] - c[0]), Math.abs(q[1] - c[1]), Math.abs(q[2] - c[2])) <= 8).length; if (n > bestN) { bestN = n; best = c; } }
-        if (bestN >= 8) paper = best;
-      }
-    }
+    const paper = cropped ? Scan.cornerPaper(ctx2d(composite(s)).getImageData(0, 0, s.w, s.h).data, s.w, s.h) : null;
     const o = findObject(s, { edgeLines: !cropped, paper });
     if (typeof o === 'string') { toast(o); return; }
-    // a gap of a few pixels between the object and the edge of the area is outside the object:
-    // let the corners reach the edge (after a trim, the last row can be a sliver of paper)
-    const { w, d, bg, tol, isObject } = o, H = o.h, near = 4;
-    const x0 = o.x0 <= near ? 0 : o.x0, y0 = o.y0 <= near ? 0 : o.y0, x1 = o.x1 >= w - 1 - near ? w - 1 : o.x1, y1 = o.y1 >= H - 1 - near ? H - 1 : o.y1, zone = Math.max(4, Math.round(Math.min(x1 - x0 + 1, y1 - y0 + 1) * 0.12));
-    // judged by color: a half-transparent pixel (the soft edge Straighten leaves) that is paper-
-    // colored is paper too
-    const devRGB = i => Math.max(Math.abs(d[i * 4] - bg[0]), Math.abs(d[i * 4 + 1] - bg[1]), Math.abs(d[i * 4 + 2] - bg[2]));
-    const clearable = i => s.mask[i] && d[i * 4 + 3] >= 16 && devRGB(i) <= tol && !isObject(i);
-    const clear = new Uint8Array(d.length >> 2);
-    let n = 0;
-    // Cropped to the card: a side the object doesn't reach (more than a few px of plain paper or
-    // card between them) has no outline at the edge, e.g. a card whose top ran off the scan. Its
-    // corners have no visible curve, so they're left alone.
-    const atEdge = { l: x0 === 0, t: y0 === 0, r: x1 === w - 1, b: y1 === H - 1 };
-    const median = a => a.slice().sort((p, q) => p - q)[a.length >> 1];
-    const corners = [[x0, y0, 'l', 't'], [x1, y0, 'r', 't'], [x0, y1, 'l', 'b'], [x1, y1, 'r', 'b']]
-      .filter(([, , sx, sy]) => !cropped || (atEdge[sx] && atEdge[sy]))
-      .map(([cx, cy]) => {
-        const sx = cx === x0 ? 1 : -1, sy = cy === y0 ? 1 : -1;
-        return { cx, cy, at: (a, b) => (cy + sy * b) * w + cx + sx * a };
-      });
-    if (!corners.length) { toast('Can’t find the corners'); return; }
-    // The radius, measured at each corner three ways: how far from the corner the outline meets
-    // each straight side, and how far in it is along the diagonal (0.29 r for a round corner).
-    // A scan's outline is faint in places, so one corner can read wrong; a card's corners are all
-    // the same, so the middle of all the readings is used for all four.
-    const readings = [];
-    for (const c of corners) {
-      const { at } = c; c.rd = [];
-      const firstIn = (alongRows, k) => { for (let t = 0; t < zone; t++) if (isObject(alongRows ? at(t, k) : at(k, t))) return t; return Infinity; };
-      let rRow = -1, rCol = -1, alongRows = 0, alongCols = 0;
-      for (let k = 0; k < zone; k++) {
-        const inRow = firstIn(true, k) <= 1, inCol = firstIn(false, k) <= 1;
-        if (rRow < 0 && inRow) rRow = k;
-        if (rCol < 0 && inCol) rCol = k;
-        alongRows += inRow; alongCols += inCol;
-      }
-      // A square corner where the card ran off the scan: the outline runs straight along one edge
-      // all the way into the corner, and there's (almost) none along the other edge. (A rounded
-      // corner of a tightly cropped card has its outline along both edges, apart from the curve.)
-      c.straight = Math.max(alongRows, alongCols) >= zone * 0.9 && Math.min(alongRows, alongCols) <= zone * 0.2;
-      let tDiag = -1; for (let t = 0; t < zone; t++) if (isObject(at(t, t))) { tDiag = t; break; }
-      for (const v of [rRow, rCol, tDiag >= 0 ? Math.round(tDiag / 0.2929) : -1]) if (v >= 0 && v < zone) { readings.push(v); c.rd.push(v); }
-    }
-    if (!readings.length) { toast('Can’t find the corners'); return; }
-    // A corner with no outline to measure, or a square one (the outline runs straight along the edge
-    // into the corner, e.g. where the card ran off the scan), is left alone. Readings of 0 (a speck
-    // or a bit of scanner edge right in the corner) don't count toward the radius, but that corner
-    // is still cleared.
-    const round = corners.filter(c => c.rd.length && !(c.straight && median(c.rd) < 2));
-    const rr = round.flatMap(c => c.rd).filter(v => v >= 2);
-    const r = rr.length ? median(rr) : 0;
-    if (r < 2) { toast('No background in the corners'); return; } // square corners
-    for (const { at } of round) {
-      // clear paper outside the curve, inside the r × r corner square
-      for (let b = 0; b < r; b++) for (let a = 0; a < r; a++) {
-        if (Math.hypot(r - a - 0.5, r - b - 0.5) <= r - 0.5) continue; // inside the curve
-        const i = at(a, b); if (!clear[i] && clearable(i)) { clear[i] = 1; n++; }
-      }
-      // the radius is an estimate: paper touching what was cleared, up to 4 px inside the curve,
-      // goes too (it stops at the outline, and 4 px can't reach into the object)
-      const R = r + 4;
-      for (let grew = true, pass = 0; grew && pass < 6; pass++) {
-        grew = false;
-        for (let b = 0; b < R; b++) for (let a = 0; a < R; a++) {
-          const dist = Math.hypot(r - a - 0.5, r - b - 0.5);
-          if ((a < r && b < r && dist > r - 0.5) || dist < r - 4.5) continue; // done already, or too deep
-          const i = at(a, b);
-          if (clear[i] || !clearable(i)) continue;
-          if ((a > 0 && clear[at(a - 1, b)]) || clear[at(a + 1, b)] || (b > 0 && clear[at(a, b - 1)]) || clear[at(a, b + 1)]) { clear[i] = 1; n++; grew = true; }
-        }
-      }
-    }
-    if (!n) { toast('No background in the corners'); return; }
-    const h = o.h;
+    const found = Scan.cornerMask(o, cropped);
+    if (typeof found === 'string') { toast(found); return; }
+    const { w, h, bg } = o, clear = found.clear;
     const cs = selNormalize({ x: s.x, y: s.y, w, h, mask: clear, matte: { color: bg.slice(0, 3).map(Math.round), inside: true } });
     if (!cs || !rectIntersect(layerRect(l), cs)) { toast('No background in the corners'); return; }
     pushHistory();
@@ -1613,8 +1318,11 @@
 
   /** The last Shrink to content result, so running it again on it just says it fits (an object
    *  pressed against the scan's edge would otherwise lose a row to the edge peeling each time). */
+  // Held weakly: the layers' canvases once later edits replace them (each a whole image, while undo
+  // keeps only patches) must not stay in memory just to answer "already fits".
   let lastShrink = null;
-  const shrinkIsFresh = () => lastShrink && state.sel === lastShrink.sel && state.layers.length === lastShrink.canvases.length && state.layers.every((l, k) => l.canvas === lastShrink.canvases[k]);
+  const shrinkMark = () => ({ sel: state.sel && new WeakRef(state.sel), canvases: state.layers.map(l => new WeakRef(l.canvas)) });
+  const shrinkIsFresh = () => !!lastShrink && !!state.sel && state.sel === (lastShrink.sel && lastShrink.sel.deref()) && state.layers.length === lastShrink.canvases.length && state.layers.every((l, k) => l.canvas === lastShrink.canvases[k].deref());
 
   /* A host (the Figma plugin) sets artboard.origin = { x, y, sx, sy } when it opens an image: where
    * that image's top left now is on the artboard, and its scale. Artboard changes keep it current, so
@@ -1715,19 +1423,22 @@
 
   function arrange(dir) {
     if (!state.selected.size) return;
-    pushHistory();
     const sel = state.layers.filter(l => state.selected.has(l.id));
     const rest = state.layers.filter(l => !state.selected.has(l.id));
-    if (dir === 'top') state.layers = [...rest, ...sel];
-    else if (dir === 'bottom') state.layers = [...sel, ...rest];
+    let L = state.layers.slice();
+    if (dir === 'top') L = [...rest, ...sel];
+    else if (dir === 'bottom') L = [...sel, ...rest];
     else {
-      const L = state.layers;
       if (dir === 'up') {
         for (let i = L.length - 2; i >= 0; i--) if (state.selected.has(L[i].id) && !state.selected.has(L[i + 1].id)) [L[i], L[i + 1]] = [L[i + 1], L[i]];
       } else {
         for (let i = 1; i < L.length; i++) if (state.selected.has(L[i].id) && !state.selected.has(L[i - 1].id)) [L[i], L[i - 1]] = [L[i - 1], L[i]];
       }
     }
+    // Already in place (Bring to front on the top layer): no undo step, which would undo nothing
+    if (L.every((l, i) => l === state.layers[i])) return;
+    pushHistory();
+    state.layers = L;
     changed();
   }
 
@@ -1742,6 +1453,7 @@
     const key = [...state.selected].join(',');
     const now = performance.now();
     if (key !== lastNudge.key || now - lastNudge.t > 1200) pushHistory(); // group rapid nudges into one undo step
+    else { dirty = true; edits++; } // (still a change: Save may have run since the step began)
     lastNudge.key = key;
     lastNudge.t = now;
     for (const l of state.layers) if (state.selected.has(l.id)) { l.x += dx; l.y += dy; }
@@ -1825,10 +1537,11 @@
     state.opts.jpegQ = q;
     savePrefs();
     const name = ($('#fname').value || docName).trim().replace(/[\\/:*?"<>|]/g, '-').replace(/\.(png|jpe?g)$/i, '');
-    Platform.saveAs(artboardBlob, `${name}.${fmt === 'png' ? 'png' : 'jpg'}`).then(res => {
+    let at = -1; // (the change count when the picture was taken, after the location was chosen)
+    Platform.saveAs(mime => { at = edits; return artboardBlob(mime); }, `${name}.${fmt === 'png' ? 'png' : 'jpg'}`).then(res => {
       if (!res) return;
       saveTarget = res; // Ctrl+S now re-saves here
-      dirty = false;
+      if (edits === at) dirty = false; // (an edit made while writing still counts as unsaved)
       toast(`Saved ${res.name}`);
     }, () => toast('Save failed'));
   });
@@ -1856,8 +1569,9 @@
     try {
       if (!asNew && saveTarget && saveTarget.handle) {
         // Already saved once: write straight to the same file, no prompts.
+        const at = edits; // the picture is taken now; an edit made while writing still counts as unsaved
         await Platform.write(saveTarget.handle, await artboardBlob(saveTarget.mime));
-        dirty = false;
+        if (edits === at) dirty = false;
         toast(`Saved ${saveTarget.name}`);
         return;
       }
@@ -1869,7 +1583,7 @@
   /** The document for a host: artboard and layers (bottom → top). Canvases are never changed once
    *  made, so a host can tell an untouched layer by its canvas. */
   function exportDocument() {
-    return { artboard: { ...state.artboard }, layers: state.layers.map(l => ({ id: l.id, name: l.name, x: l.x, y: l.y, canvas: l.canvas, src: l.src || null, visible: l.visible })) };
+    return { artboard: { ...state.artboard }, layers: state.layers.map(l => ({ id: l.id, name: l.name, x: l.x, y: l.y, canvas: l.canvas, src: l.src || null, atFull: !!l.atFull, hostFull: l.hostFull || null, flattened: !!l.flattened, mergedFrom: l.mergedFrom || null, visible: l.visible })) };
   }
   /** Saves an arbitrary piece (a selection or a layer) without changing the document's save target. */
   async function saveCanvasAs(canvas, name) {
@@ -1932,7 +1646,6 @@
   }
   const ZOOMS = [0.03, 0.05, 0.1, 0.125, 0.25, 0.333, 0.5, 0.667, 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
   let lastMouse = null; // device px, inside canvas
-
   /* While the view is still the automatic fit (an image just opened, Ctrl+0), it re-fits when the
    * window changes size, e.g. a window that opens with a file and then settles. Zooming or panning
    * ends that: from then on the view stays where the user put it. */
@@ -1979,7 +1692,7 @@
   function readColors() {
     const cs = getComputedStyle(document.documentElement);
     const v = n => cs.getPropertyValue(n).trim();
-    colors = { stage: v('--stage'), dim: v('--stage-dim'), edge: v('--artboard-edge'), accent: v('--accent-line'), grid: v('--grid'), ca: v('--checker-a'), cb: v('--checker-b'), muted: v('--muted') };
+    colors = { stage: v('--stage'), dim: v('--stage-dim'), edge: v('--artboard-edge'), accent: v('--accent-line'), fill: v('--accent'), grid: v('--grid'), ca: v('--checker-a'), cb: v('--checker-b'), muted: v('--muted') };
     const sz = Math.round(8 * dpr), p = makeCanvas(sz * 2, sz * 2), g = p.getContext('2d');
     g.fillStyle = colors.ca; g.fillRect(0, 0, sz * 2, sz * 2);
     g.fillStyle = colors.cb; g.fillRect(sz, 0, sz, sz); g.fillRect(0, sz, sz, sz);
@@ -2018,6 +1731,14 @@
   }
   /* ---------- layer scale handles */
   const dispRect = l => ({ x: l.x, y: l.y, w: l.dw || l.canvas.width, h: l.dh || l.canvas.height });
+  /** A scale as a percentage: one value when one scale gives both sizes after rounding to whole pixels
+   *  (199 × 133 of 300 × 200 read 66% and 67%), else both (11 × 10 of 10 × 10 is 110% × 100%). */
+  function scalePct(w, w0, h, h0) {
+    const pw = Math.round((w / w0) * 100), ph = Math.round((h / h0) * 100);
+    const alike = Math.max((w - 0.5) / w0, (h - 0.5) / h0) < Math.min((w + 0.5) / w0, (h + 0.5) / h0);
+    if (pw === ph || alike) return `${Math.round((w0 >= h0 ? w / w0 : h / h0) * 100)}%`;
+    return `${pw}% × ${ph}%`;
+  }
   /** The one selected, visible layer that shows scale handles (pointer tool only). */
   function scalableLayer() {
     if (state.tool !== 'pointer' || state.selected.size !== 1) return null;
@@ -2048,245 +1769,327 @@
     renderQueued = true;
     requestAnimationFrame(render);
   }
+  /** Draws the view: each part below in this order, from the picture up to the marks over it. */
+  /** A layer canvas as a pattern for drawing the view (drawPicture). A pattern holds the canvas as it
+   *  was when made, so one is kept per canvas (canvases don't change once made), except while an
+   *  eraser stroke paints into its layer's canvas: then a fresh one each frame. */
+  const patterns = new WeakMap();
+  function layerPattern(c) {
+    const live = drag && drag.kind === 'erase', kept = live ? null : patterns.get(c);
+    if (kept && kept.g === vg) return kept.p; // (made for the view canvas in use: P3 documents draw on another)
+    const p = vg.createPattern(c, 'no-repeat');
+    if (!live) patterns.set(c, { g: vg, p });
+    return p;
+  }
   function render() {
     renderQueued = false;
     const g = vg, W = vc.width, H = vc.height, s = view.s;
     const ox = Math.round(view.ox), oy = Math.round(view.oy), A = state.artboard;
     const X = x => Math.round(ox + x * s), Y = y => Math.round(oy + y * s);
-    g.setTransform(1, 0, 0, 1, 0, 0);
-    g.setLineDash([]);
-    g.fillStyle = colors.stage;
-    g.fillRect(0, 0, W, H);
-
     const ax = X(0), ay = Y(0), aw = X(A.w) - ax, ah = Y(A.h) - ay;
-    if (A.bg) g.fillStyle = A.bg;
-    else { checker.setTransform(new DOMMatrix().translate(ax, ay)); g.fillStyle = checker; }
-    g.fillRect(ax, ay, aw, ah);
+    const lw = Math.max(1, Math.round(dpr));
+    drawPicture();
+    drawOffCanvas();
+    drawPixelGrid();
+    drawGuides();
+    drawLayerOutlines();
+    drawSpacingHandles();
+    drawScaleHandles();
+    drawArtboardLabel();
+    drawDragPreview();
+    drawBrush();
+    drawWandReadout();
+    drawAnts();
+    drawDragBadge();
+    showZoom();
 
-    g.imageSmoothingEnabled = s < 1;
-    g.imageSmoothingQuality = 'high';
-    for (const l of state.layers) {
-      if (!l.visible) continue;
-      const x = X(l.x), y = Y(l.y), r = dispRect(l);
-      if (l.dw) { // live scale preview: draw the original pixels smoothly at the new size
-        g.save();
-        g.imageSmoothingEnabled = true;
-        g.drawImage(l.src || l.canvas, x, y, X(l.x + r.w) - x, Y(l.y + r.h) - y);
-        g.restore();
-      } else {
-        // Exact (unrounded) position and size, so every layer samples the same pixel grid: rounding
-        // each layer's edges on its own left a 1 px seam between a cut-out hole and the piece put
-        // back in it at zooms like 150%. drawImage doesn't soften the edges of a fractional rect.
-        g.drawImage(l.canvas, ox + l.x * s, oy + l.y * s, r.w * s, r.h * s);
-      }
-    }
+    // The stage, the artboard's background (color or checkerboard) and every visible layer.
+    function drawPicture() {
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.setLineDash([]);
+      g.fillStyle = colors.stage;
+      g.fillRect(0, 0, W, H);
 
-    // Dim everything outside the artboard (still visible, clearly "off canvas").
-    g.fillStyle = colors.dim;
-    g.beginPath();
-    g.rect(0, 0, W, H);
-    g.rect(ax, ay, aw, ah);
-    g.fill('evenodd');
-    g.strokeStyle = colors.edge;
-    g.lineWidth = 1;
-    g.strokeRect(ax - 0.5, ay - 0.5, aw + 1, ah + 1);
+      if (A.bg) g.fillStyle = A.bg;
+      else { checker.setTransform(new DOMMatrix().translate(ax, ay)); g.fillStyle = checker; }
+      g.fillRect(ax, ay, aw, ah);
 
-    // Pixel grid when zoomed in far enough.
-    if (s / dpr >= 8) {
-      const x0 = Math.floor(-ox / s), x1 = Math.ceil((W - ox) / s), y0 = Math.floor(-oy / s), y1 = Math.ceil((H - oy) / s);
-      g.beginPath();
-      for (let x = x0; x <= x1; x++) { const px = X(x) + 0.5; g.moveTo(px, 0); g.lineTo(px, H); }
-      for (let y = y0; y <= y1; y++) { const py = Y(y) + 0.5; g.moveTo(0, py); g.lineTo(W, py); }
-      g.strokeStyle = colors.grid;
-      g.lineWidth = 1;
-      g.stroke();
-    }
-
-    // Smart guides (while dragging a layer that snapped to something).
-    if (guides.length && drag) {
-      g.strokeStyle = GUIDE_COLOR;
-      g.lineWidth = Math.max(1, Math.round(dpr));
-      g.beginPath();
-      for (const gd of guides) {
-        if (gd.type === 'gap') continue;
-        if (gd.axis === 'x') { const gx = X(gd.v) + 0.5; g.moveTo(gx, Y(gd.a)); g.lineTo(gx, Y(gd.b)); }
-        else { const gy = Y(gd.v) + 0.5; g.moveTo(X(gd.a), gy); g.lineTo(X(gd.b), gy); }
-      }
-      g.stroke();
-      // Equal-spacing markers: measure line with end ticks + the gap in px.
-      const tick = Math.round(4 * dpr);
-      g.font = `600 ${Math.round(10 * dpr)}px "Segoe UI", system-ui, sans-serif`;
-      g.textBaseline = 'middle';
-      for (const gd of guides) {
-        if (gd.type !== 'gap') continue;
-        g.strokeStyle = GAP_COLOR;
-        g.beginPath();
-        let mx, my;
-        if (gd.axis === 'x') {
-          const y0 = Y(gd.at) + 0.5, x0 = X(gd.a), x1 = X(gd.b);
-          g.moveTo(x0, y0); g.lineTo(x1, y0);
-          g.moveTo(x0 + 0.5, y0 - tick); g.lineTo(x0 + 0.5, y0 + tick);
-          g.moveTo(x1 - 0.5, y0 - tick); g.lineTo(x1 - 0.5, y0 + tick);
-          mx = (x0 + x1) / 2; my = y0 + tick + 9 * dpr;
+      g.imageSmoothingEnabled = s < 1;
+      g.imageSmoothingQuality = 'high';
+      for (const l of state.layers) {
+        if (!l.visible) continue;
+        const x = X(l.x), y = Y(l.y), r = dispRect(l);
+        if (l.dw) { // live scale preview: draw the original pixels smoothly at the new size
+          g.save();
+          g.imageSmoothingEnabled = true;
+          g.drawImage(l.src || l.canvas, x, y, X(l.x + r.w) - x, Y(l.y + r.h) - y);
+          g.restore();
+        } else if (s < 1) {
+          g.drawImage(l.canvas, ox + l.x * s, oy + l.y * s, r.w * s, r.h * s); // (smooth, shrinking)
         } else {
-          const x0 = X(gd.at) + 0.5, y0 = Y(gd.a), y1 = Y(gd.b);
-          g.moveTo(x0, y0); g.lineTo(x0, y1);
-          g.moveTo(x0 - tick, y0 + 0.5); g.lineTo(x0 + tick, y0 + 0.5);
-          g.moveTo(x0 - tick, y1 - 0.5); g.lineTo(x0 + tick, y1 - 0.5);
-          mx = x0 + tick + 14 * dpr; my = (y0 + y1) / 2;
+          // Every layer samples the same pixel grid: a device pixel shows the layer pixel under its
+          // center. Rounding each layer's edges on its own left a 1 px seam between a cut-out hole and
+          // the piece put back in it at zooms like 150%, and drawing at the exact fractional rect left
+          // one on the Mac at 125% (Chromium softens a fractional edge there, so hole and piece each
+          // cover the shared pixel only partly). So: the layer as a pattern, filled into the device
+          // pixels whose centers fall on it (a whole-pixel rect: no edge is ever partial).
+          const a = ox + l.x * s, b = oy + l.y * s, x0 = Math.ceil(a - 0.5), y0 = Math.ceil(b - 0.5);
+          const x1 = Math.ceil(a + r.w * s - 0.5), y1 = Math.ceil(b + r.h * s - 0.5);
+          if (x1 > x0 && y1 > y0) {
+            const p = layerPattern(l.canvas);
+            // (a pixel center exactly between two layer pixels takes the right / lower one, as the rect
+            // above counts it; graphics cards may round that tie the other way, hence the 0.01 px nudge)
+            p.setTransform(new DOMMatrix([s, 0, 0, s, a - 0.01, b - 0.01]));
+            g.fillStyle = p;
+            g.fillRect(x0, y0, x1 - x0, y1 - y0);
+          }
+        }
+      }
+    }
+    // Dim everything outside the artboard (still visible, clearly "off canvas").
+    function drawOffCanvas() {
+      g.fillStyle = colors.dim;
+      g.beginPath();
+      g.rect(0, 0, W, H);
+      g.rect(ax, ay, aw, ah);
+      g.fill('evenodd');
+      g.strokeStyle = colors.edge;
+      g.lineWidth = 1;
+      g.strokeRect(ax - 0.5, ay - 0.5, aw + 1, ah + 1);
+    }
+    // Pixel grid when zoomed in far enough.
+    function drawPixelGrid() {
+      if (s / dpr >= 8) {
+        const x0 = Math.floor(-ox / s), x1 = Math.ceil((W - ox) / s), y0 = Math.floor(-oy / s), y1 = Math.ceil((H - oy) / s);
+        g.beginPath();
+        for (let x = x0; x <= x1; x++) { const px = X(x) + 0.5; g.moveTo(px, 0); g.lineTo(px, H); }
+        for (let y = y0; y <= y1; y++) { const py = Y(y) + 0.5; g.moveTo(0, py); g.lineTo(W, py); }
+        g.strokeStyle = colors.grid;
+        g.lineWidth = 1;
+        g.stroke();
+      }
+    }
+    // Smart guides (while dragging a layer that snapped to something).
+    function drawGuides() {
+      if (guides.length && drag) {
+        g.strokeStyle = GUIDE_COLOR;
+        g.lineWidth = Math.max(1, Math.round(dpr));
+        g.beginPath();
+        for (const gd of guides) {
+          if (gd.type === 'gap') continue;
+          if (gd.axis === 'x') { const gx = X(gd.v) + 0.5; g.moveTo(gx, Y(gd.a)); g.lineTo(gx, Y(gd.b)); }
+          else { const gy = Y(gd.v) + 0.5; g.moveTo(X(gd.a), gy); g.lineTo(X(gd.b), gy); }
         }
         g.stroke();
-        const text = String(gd.label), tw = g.measureText(text).width, ph = Math.round(15 * dpr), pw = tw + 8 * dpr;
-        g.fillStyle = GAP_COLOR;
-        g.beginPath(); g.roundRect(Math.round(mx - pw / 2), Math.round(my - ph / 2), pw, ph, 3 * dpr); g.fill();
-        g.fillStyle = '#fff';
-        g.fillText(text, Math.round(mx - tw / 2), Math.round(my) + 0.5);
-      }
-    }
-
-    // Layer outlines.
-    const lw = Math.max(1, Math.round(dpr));
-    const outline = (l, width) => {
-      const r = dispRect(l), x = X(l.x), y = Y(l.y), w = X(l.x + r.w) - x, h = Y(l.y + r.h) - y;
-      g.lineWidth = width;
-      g.strokeRect(x - width / 2, y - width / 2, w + width, h + width);
-    };
-    g.strokeStyle = colors.accent;
-    if (state.tool === 'pointer' && hoverId != null && !state.selected.has(hoverId) && !drag) {
-      const h = getLayer(hoverId);
-      if (h && h.visible) outline(h, lw);
-    }
-    for (const id of state.selected) {
-      const l = getLayer(id);
-      if (l && l.visible) outline(l, lw * (id === state.active ? 2 : 1));
-    }
-
-    // Spacing handles: a pink pill in each gap of a selected row/column.
-    if (!drag || drag.kind === 'gapDrag') {
-      for (const h of gapHandles()) {
-        g.fillStyle = GAP_COLOR;
-        g.strokeStyle = '#fff';
-        g.lineWidth = Math.max(1, dpr);
-        g.beginPath();
-        g.roundRect(Math.round(h.x), Math.round(h.y), h.w, h.h, Math.min(h.w, h.h) / 2);
-        g.fill();
-        g.stroke();
-      }
-    }
-
-    // Scale handles on a single selected layer, plus a size readout while scaling.
-    const sl = scalableLayer();
-    if (sl && (!drag || drag.kind === 'scale')) {
-      const r = layerScreenRect(sl), hs = Math.round(7 * dpr);
-      g.strokeStyle = colors.accent;
-      g.lineWidth = lw;
-      for (const [hx, hy] of handlePoints(r.x, r.y, r.w, r.h)) {
-        g.fillStyle = '#fff';
-        g.fillRect(Math.round(hx - hs / 2), Math.round(hy - hs / 2), hs, hs);
-        g.strokeRect(Math.round(hx - hs / 2) + 0.5, Math.round(hy - hs / 2) + 0.5, hs - 1, hs - 1);
-      }
-      if (drag && drag.kind === 'scale' && drag.moved) {
-        const d = dispRect(sl), base = sl.src || sl.canvas;
-        const pct = Math.round((d.w / base.width) * 100), pctH = Math.round((d.h / base.height) * 100);
-        const text = `${d.w} × ${d.h}  ·  ${pct === pctH ? pct + '%' : pct + '% × ' + pctH + '%'}`;
-        g.font = `600 ${Math.round(11 * dpr)}px "Segoe UI", system-ui, sans-serif`;
+        // Equal-spacing markers: measure line with end ticks + the gap in px.
+        const tick = Math.round(4 * dpr);
+        g.font = `600 ${Math.round(10 * dpr)}px "Segoe UI", system-ui, sans-serif`;
         g.textBaseline = 'middle';
-        const tw = g.measureText(text).width, bw = tw + 14 * dpr, bh = 20 * dpr;
-        const bx = Math.round(r.x + r.w / 2 - bw / 2), by = Math.round(r.y + r.h + 10 * dpr);
-        g.fillStyle = colors.accent;
-        g.fillRect(bx, by, bw, bh);
-        g.fillStyle = '#fff';
-        g.fillText(text, bx + 7 * dpr, by + bh / 2);
+        for (const gd of guides) {
+          if (gd.type !== 'gap') continue;
+          g.strokeStyle = GAP_COLOR;
+          g.beginPath();
+          let mx, my;
+          if (gd.axis === 'x') {
+            const y0 = Y(gd.at) + 0.5, x0 = X(gd.a), x1 = X(gd.b);
+            g.moveTo(x0, y0); g.lineTo(x1, y0);
+            g.moveTo(x0 + 0.5, y0 - tick); g.lineTo(x0 + 0.5, y0 + tick);
+            g.moveTo(x1 - 0.5, y0 - tick); g.lineTo(x1 - 0.5, y0 + tick);
+            mx = (x0 + x1) / 2; my = y0 + tick + 9 * dpr;
+          } else {
+            const x0 = X(gd.at) + 0.5, y0 = Y(gd.a), y1 = Y(gd.b);
+            g.moveTo(x0, y0); g.lineTo(x0, y1);
+            g.moveTo(x0 - tick, y0 + 0.5); g.lineTo(x0 + tick, y0 + 0.5);
+            g.moveTo(x0 - tick, y1 - 0.5); g.lineTo(x0 + tick, y1 - 0.5);
+            mx = x0 + tick + 14 * dpr; my = (y0 + y1) / 2;
+          }
+          g.stroke();
+          const text = String(gd.label), tw = g.measureText(text).width, ph = Math.round(15 * dpr), pw = tw + 8 * dpr;
+          g.fillStyle = GAP_COLOR;
+          g.beginPath(); g.roundRect(Math.round(mx - pw / 2), Math.round(my - ph / 2), pw, ph, 3 * dpr); g.fill();
+          g.fillStyle = '#fff';
+          g.fillText(text, Math.round(mx - tw / 2), Math.round(my) + 0.5);
+        }
       }
     }
-
-    // Artboard label (click it to select the artboard) + selection handles.
-    const abSelected = artboardSel && state.tool === 'pointer';
-    g.font = `${Math.round(11 * dpr)}px "Segoe UI", system-ui, sans-serif`;
-    g.textBaseline = 'bottom';
-    const label = `Artboard  ${A.w} × ${A.h}`, tw = g.measureText(label).width;
-    labelRect = { x: ax, y: ay - Math.round(20 * dpr), w: tw, h: Math.round(18 * dpr) };
-    g.fillStyle = abSelected ? colors.accent : colors.muted;
-    g.fillText(label, ax, ay - Math.round(5 * dpr));
-    if (abSelected) {
+    // Layer outlines.
+    function drawLayerOutlines() {
+      const outline = (l, width) => {
+        const r = dispRect(l), x = X(l.x), y = Y(l.y), w = X(l.x + r.w) - x, h = Y(l.y + r.h) - y;
+        g.lineWidth = width;
+        g.strokeRect(x - width / 2, y - width / 2, w + width, h + width);
+      };
       g.strokeStyle = colors.accent;
-      g.lineWidth = lw;
-      g.strokeRect(ax - lw / 2, ay - lw / 2, aw + lw, ah + lw);
-      const hs = Math.round(7 * dpr);
-      for (const [hx, hy] of handlePoints(ax, ay, aw, ah)) {
-        g.fillStyle = '#fff';
-        g.fillRect(Math.round(hx - hs / 2), Math.round(hy - hs / 2), hs, hs);
-        g.strokeRect(Math.round(hx - hs / 2) + 0.5, Math.round(hy - hs / 2) + 0.5, hs - 1, hs - 1);
+      if (state.tool === 'pointer' && hoverId != null && !state.selected.has(hoverId) && !drag) {
+        const h = getLayer(hoverId);
+        if (h && h.visible) outline(h, lw);
+      }
+      for (const id of state.selected) {
+        const l = getLayer(id);
+        if (l && l.visible) outline(l, lw * (id === state.active ? 2 : 1));
       }
     }
-
-    // Drag previews.
-    if (drag && (drag.kind === 'marquee' || drag.kind === 'rubber')) {
-      const r = drag.kind === 'marquee' ? marqueeRect(drag) : dragRect(drag);
-      const x = X(r.x), y = Y(r.y), w = X(r.x + r.w) - x, h = Y(r.y + r.h) - y;
-      if (drag.kind === 'rubber') {
-        g.fillStyle = 'rgba(0,115,231,0.08)';
-        g.fillRect(x, y, w, h);
+    // Spacing handles: a pink pill in each gap of a selected row/column.
+    function drawSpacingHandles() {
+      if (!drag || drag.kind === 'gapDrag') {
+        for (const h of gapHandles()) {
+          g.fillStyle = GAP_COLOR;
+          g.strokeStyle = '#fff';
+          g.lineWidth = Math.max(1, dpr);
+          g.beginPath();
+          g.roundRect(Math.round(h.x), Math.round(h.y), h.w, h.h, Math.min(h.w, h.h) / 2);
+          g.fill();
+          g.stroke();
+        }
+      }
+    }
+    // Scale handles on a single selected layer (its size while scaling: drawDragBadge).
+    function drawScaleHandles() {
+      const sl = scalableLayer();
+      if (sl && (!drag || drag.kind === 'scale')) {
+        const r = layerScreenRect(sl), hs = Math.round(7 * dpr);
         g.strokeStyle = colors.accent;
         g.lineWidth = lw;
-        g.strokeRect(x + 0.5, y + 0.5, w, h);
-      } else {
-        g.lineWidth = lw;
-        g.strokeStyle = '#fff';
-        g.strokeRect(x + 0.5, y + 0.5, w, h);
-        g.setLineDash([4 * dpr, 4 * dpr]);
-        g.strokeStyle = '#000';
-        g.strokeRect(x + 0.5, y + 0.5, w, h);
-        g.setLineDash([]);
+        for (const [hx, hy] of handlePoints(r.x, r.y, r.w, r.h)) {
+          g.fillStyle = '#fff';
+          g.fillRect(Math.round(hx - hs / 2), Math.round(hy - hs / 2), hs, hs);
+          g.strokeRect(Math.round(hx - hs / 2) + 0.5, Math.round(hy - hs / 2) + 0.5, hs - 1, hs - 1);
+        }
       }
     }
-
-    // Eraser brush outline (white + dark ring so it shows on any color).
-    if (state.tool === 'eraser' && lastMouse && !spaceDown) {
-      const r = Math.max(1.5 * dpr, (state.opts.eraserSize / 2) * s);
-      g.lineWidth = Math.max(1, dpr);
-      g.beginPath(); g.arc(lastMouse.x, lastMouse.y, r, 0, Math.PI * 2);
-      g.strokeStyle = 'rgba(255,255,255,0.9)'; g.stroke();
-      g.beginPath(); g.arc(lastMouse.x, lastMouse.y, r + g.lineWidth, 0, Math.PI * 2);
-      g.strokeStyle = 'rgba(0,0,0,0.55)'; g.stroke();
-    }
-
-    // Wand tolerance drag readout.
-    if (drag && drag.kind === 'wandDrag' && drag.moved) {
-      const r = drag.dist * dpr;
-      g.lineWidth = lw;
-      g.strokeStyle = colors.accent;
-      g.fillStyle = 'rgba(0,115,231,0.06)';
-      g.beginPath();
-      g.arc(drag.sp.x, drag.sp.y, r, 0, Math.PI * 2);
-      g.fill();
-      g.stroke();
-      const text = `Tolerance ${state.opts.wandTol}`;
+    // While dragging, one badge centered under what's dragged (held just inside the canvas bottom when
+    // there's no room below; flipping it above or past the edge made it flicker as a corner crossed that
+    // line): a marquee's size, moved layers' position, a scaled layer's size. Shown only during the drag.
+    function drawDragBadge() {
+      if (!drag || drag.kind === 'pan') return;
+      let r = null, text = '';
+      if (drag.kind === 'marquee') {
+        const m = marqueeRect(drag);
+        if (m.w > 0 && m.h > 0) { text = `${m.w} × ${m.h}`; r = m; } // size only, as Figma shows while drawing
+      } else if (drag.kind === 'move' && drag.moved) {
+        const ls = drag.orig.map(o => getLayer(o.id)).filter(Boolean);
+        if (ls.length) {
+          const b = ls.map(dispRect).reduce((u, d) => {
+            const x = Math.min(u.x, d.x), y = Math.min(u.y, d.y);
+            return { x, y, w: Math.max(u.x + u.w, d.x + d.w) - x, h: Math.max(u.y + u.h, d.y + d.h) - y };
+          });
+          text = `${b.x}, ${b.y}`; r = b;
+        }
+      } else if (drag.kind === 'scale' && drag.moved) {
+        const sl = scalableLayer();
+        if (sl) {
+          const d = dispRect(sl), base = sl.src || sl.canvas;
+          text = `${d.w} × ${d.h}  ·  ${scalePct(d.w, base.width, d.h, base.height)}`; r = d;
+        }
+      }
+      if (!r) return;
+      const x0 = X(r.x), x1 = X(r.x + r.w), y1 = Y(r.y + r.h);
       g.font = `600 ${Math.round(11 * dpr)}px "Segoe UI", system-ui, sans-serif`;
       g.textBaseline = 'middle';
-      const tw = g.measureText(text).width, bx = drag.sp.x + 12 * dpr, by = drag.sp.y - 22 * dpr;
-      g.fillStyle = colors.accent;
-      g.fillRect(bx, by - 9 * dpr, tw + 12 * dpr, 18 * dpr);
+      const bw = Math.round(g.measureText(text).width + 14 * dpr), bh = Math.round(20 * dpr), gap = 10 * dpr, edge = 4 * dpr;
+      const bx = Math.round(Math.max(edge, Math.min(W - bw - edge, (x0 + x1) / 2 - bw / 2)));
+      const by = Math.round(Math.max(edge, Math.min(H - bh - edge, y1 + gap)));
+      g.fillStyle = colors.fill; // (--accent: white text passes on it in both themes)
+      g.fillRect(bx, by, bw, bh);
       g.fillStyle = '#fff';
-      g.fillText(text, bx + 6 * dpr, by);
+      g.fillText(text, bx + 7 * dpr, by + bh / 2);
     }
-
+    // Artboard label (click it to select the artboard) + selection handles.
+    function drawArtboardLabel() {
+      const abSelected = artboardSel && state.tool === 'pointer';
+      g.font = `${Math.round(11 * dpr)}px "Segoe UI", system-ui, sans-serif`;
+      g.textBaseline = 'bottom';
+      const label = `Artboard  ${A.w} × ${A.h}`, tw = g.measureText(label).width;
+      labelRect = { x: ax, y: ay - Math.round(20 * dpr), w: tw, h: Math.round(18 * dpr) };
+      g.fillStyle = abSelected ? colors.accent : colors.muted;
+      g.fillText(label, ax, ay - Math.round(5 * dpr));
+      if (abSelected) {
+        g.strokeStyle = colors.accent;
+        g.lineWidth = lw;
+        g.strokeRect(ax - lw / 2, ay - lw / 2, aw + lw, ah + lw);
+        const hs = Math.round(7 * dpr);
+        for (const [hx, hy] of handlePoints(ax, ay, aw, ah)) {
+          g.fillStyle = '#fff';
+          g.fillRect(Math.round(hx - hs / 2), Math.round(hy - hs / 2), hs, hs);
+          g.strokeRect(Math.round(hx - hs / 2) + 0.5, Math.round(hy - hs / 2) + 0.5, hs - 1, hs - 1);
+        }
+      }
+    }
+    // Drag previews.
+    function drawDragPreview() {
+      if (drag && (drag.kind === 'marquee' || drag.kind === 'rubber')) {
+        const r = drag.kind === 'marquee' ? marqueeRect(drag) : dragRect(drag);
+        const x = X(r.x), y = Y(r.y), w = X(r.x + r.w) - x, h = Y(r.y + r.h) - y;
+        if (drag.kind === 'rubber') {
+          g.fillStyle = 'rgba(0,115,231,0.08)';
+          g.fillRect(x, y, w, h);
+          g.strokeStyle = colors.accent;
+          g.lineWidth = lw;
+          g.strokeRect(x + 0.5, y + 0.5, w, h);
+        } else {
+          g.lineWidth = lw;
+          g.strokeStyle = '#fff';
+          g.strokeRect(x + 0.5, y + 0.5, w, h);
+          g.setLineDash([4 * dpr, 4 * dpr]);
+          g.strokeStyle = '#000';
+          g.strokeRect(x + 0.5, y + 0.5, w, h);
+          g.setLineDash([]);
+        }
+      }
+    }
+    // Eraser brush outline (white + dark ring so it shows on any color).
+    function drawBrush() {
+      if (state.tool === 'eraser' && lastMouse && !spaceDown) {
+        const r = Math.max(1.5 * dpr, (state.opts.eraserSize / 2) * s);
+        g.lineWidth = Math.max(1, dpr);
+        g.beginPath(); g.arc(lastMouse.x, lastMouse.y, r, 0, Math.PI * 2);
+        g.strokeStyle = 'rgba(255,255,255,0.9)'; g.stroke();
+        g.beginPath(); g.arc(lastMouse.x, lastMouse.y, r + g.lineWidth, 0, Math.PI * 2);
+        g.strokeStyle = 'rgba(0,0,0,0.55)'; g.stroke();
+      }
+    }
+    // Wand tolerance drag readout.
+    function drawWandReadout() {
+      if (drag && drag.kind === 'wandDrag' && drag.moved) {
+        const r = drag.dist * dpr;
+        g.lineWidth = lw;
+        g.strokeStyle = colors.accent;
+        g.fillStyle = 'rgba(0,115,231,0.06)';
+        g.beginPath();
+        g.arc(drag.sp.x, drag.sp.y, r, 0, Math.PI * 2);
+        g.fill();
+        g.stroke();
+        const text = `Tolerance ${state.opts.wandTol}`;
+        g.font = `600 ${Math.round(11 * dpr)}px "Segoe UI", system-ui, sans-serif`;
+        g.textBaseline = 'middle';
+        const tw = g.measureText(text).width, bx = drag.sp.x + 12 * dpr, by = drag.sp.y - 22 * dpr;
+        g.fillStyle = colors.fill;
+        g.fillRect(bx, by - 9 * dpr, tw + 12 * dpr, 18 * dpr);
+        g.fillStyle = '#fff';
+        g.fillText(text, bx + 6 * dpr, by);
+      }
+    }
     // Marching ants.
-    if (state.sel) {
-      const p = getSelPath();
-      g.setTransform(s, 0, 0, s, ox, oy);
-      g.lineWidth = lw / s;
-      g.strokeStyle = '#fff';
-      g.stroke(p);
-      g.setLineDash([4 * dpr / s, 4 * dpr / s]);
-      g.lineDashOffset = -ants * dpr / s;
-      g.strokeStyle = '#000';
-      g.stroke(p);
-      g.setLineDash([]);
-      g.setTransform(1, 0, 0, 1, 0, 0);
+    function drawAnts() {
+      if (state.sel) {
+        const p = getSelPath();
+        g.setTransform(s, 0, 0, s, ox, oy);
+        g.lineWidth = lw / s;
+        g.strokeStyle = '#fff';
+        g.stroke(p);
+        g.setLineDash([4 * dpr / s, 4 * dpr / s]);
+        g.lineDashOffset = -ants * dpr / s;
+        g.strokeStyle = '#000';
+        g.stroke(p);
+        g.setLineDash([]);
+        g.setTransform(1, 0, 0, 1, 0, 0);
+      }
     }
-    const zl = $('#zoomLabel'), zt = `${Math.round((s / dpr) * 100)}%`;
-    if (zl.textContent !== zt) { zl.textContent = zt; zl.setAttribute('aria-label', `Zoom ${zt}. Set to 100%`); }
+    // The zoom percentage in the status bar.
+    function showZoom() {
+      const zl = $('#zoomLabel'), zt = `${Math.round((s / dpr) * 100)}%`;
+      if (zl.textContent !== zt) { zl.textContent = zt; zl.setAttribute('aria-label', `Zoom ${zt}. Set to 100%`); }
+    }
   }
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   // (with reduced motion the ants stand still; the dashed outline still shows the selection)
@@ -2319,89 +2122,13 @@
   let guides = [];              // [{ axis: 'x'|'y', v, a, b }] lines to draw while dragging
   /** Edges + centers of the artboard and every visible layer not being dragged. */
   function snapTargets(exclude) {
-    const xs = [], ys = [], A = state.artboard;
-    const add = r => {
-      xs.push({ v: r.x, r }, { v: r.x + r.w / 2, r }, { v: r.x + r.w, r });
-      ys.push({ v: r.y, r }, { v: r.y + r.h / 2, r }, { v: r.y + r.h, r });
-    };
-    add({ x: 0, y: 0, w: A.w, h: A.h });
-    for (const l of state.layers) if (l.visible && !exclude.has(l.id)) add(layerRect(l));
-    return { xs, ys };
-  }
-  /** Closest target to any of the moving values, within thr. → { delta, v, r } or null */
-  function bestSnap(vals, targets, thr) {
-    let best = null;
-    for (const m of vals) {
-      for (const t of targets) {
-        const dd = t.v - m;
-        if (Math.abs(dd) <= thr && (!best || Math.abs(dd) < Math.abs(best.delta))) best = { delta: dd, v: t.v, r: t.r };
-      }
-    }
-    return best;
+    return Snap.snapTargets(state.artboard, state.layers.filter(l => l.visible && !exclude.has(l.id)).map(layerRect));
   }
   /* ---------- equal-spacing snapping (Figma's pink distance markers)
-   * axis 'x' = spacing along a row (horizontal gaps), 'y' = along a column (vertical gaps). */
+   * axis 'x' = spacing along a row (horizontal gaps), 'y' = along a column (vertical gaps).
+   * The finding is in cutout/snap.js (bestSnap, existingGaps, spacingSnap, gapGuides); the drags that
+   * use it and the drawing of the guides are here. */
   const GAP_COLOR = '#E8449B';
-  const AX = { x: { p: 'x', s: 'w', cp: 'y', cs: 'h' }, y: { p: 'y', s: 'h', cp: 'x', cs: 'w' } };
-  /** Do a and b overlap across the axis (i.e. sit in the same row / column)? */
-  function crossOverlap(a, b, axis) {
-    const { cp, cs } = AX[axis];
-    return Math.min(a[cp] + a[cs], b[cp] + b[cs]) - Math.max(a[cp], b[cp]) > 0;
-  }
-  function crossMid(a, b, axis) {
-    const { cp, cs } = AX[axis];
-    return (Math.max(a[cp], b[cp]) + Math.min(a[cp] + a[cs], b[cp] + b[cs])) / 2;
-  }
-  /** Gaps between neighbouring layers in the same row/column (nothing in between). */
-  function existingGaps(rects, axis) {
-    const { p, s } = AX[axis], out = [];
-    for (const a of rects) {
-      for (const b of rects) {
-        if (a === b || !crossOverlap(a, b, axis)) continue;
-        const g = b[p] - (a[p] + a[s]);
-        if (g <= 0) continue;
-        const blocked = rects.some(c => c !== a && c !== b && c[p] >= a[p] + a[s] && c[p] + c[s] <= b[p] && crossOverlap(c, a, axis) && crossOverlap(c, b, axis));
-        if (!blocked) out.push({ g, a, b });
-      }
-    }
-    return out;
-  }
-  /** Best equal-spacing position for the moving box on one axis. → { delta, kind, L, R, ref } or null */
-  function spacingSnap(axis, box, rects, gaps, thr) {
-    const { p, s } = AX[axis];
-    let L = null, R = null; // nearest neighbours before / after the box, in the same row/column
-    for (const r of rects) {
-      if (!crossOverlap(r, box, axis)) continue;
-      if (r[p] + r[s] <= box[p] + thr && (!L || r[p] + r[s] > L[p] + L[s])) L = r;
-      if (r[p] >= box[p] + box[s] - thr && (!R || r[p] < R[p])) R = r;
-    }
-    const cands = [];
-    if (L && R) { // centered between two: equal gaps on both sides
-      const g = (R[p] - (L[p] + L[s]) - box[s]) / 2;
-      if (g > 0) cands.push({ v: L[p] + L[s] + g, kind: 'between', L, R });
-    }
-    for (const G of gaps) { // same gap as an existing pair
-      if (L && G.a !== L) cands.push({ v: L[p] + L[s] + G.g, kind: 'after', L, ref: G });
-      if (R && G.b !== R) cands.push({ v: R[p] - G.g - box[s], kind: 'before', R, ref: G });
-    }
-    let best = null;
-    for (const c of cands) {
-      const dd = c.v - box[p];
-      if (Math.abs(dd) <= thr && (!best || Math.abs(dd) < Math.abs(best.delta))) best = { ...c, delta: dd };
-    }
-    return best;
-  }
-  /** Pink markers for a spacing snap, measured against the final (rounded) box. */
-  function gapGuides(axis, sp, box) {
-    const { p, s } = AX[axis], out = [];
-    const seg = (a, b, at) => ({ type: 'gap', axis, a, b, at, label: Math.round(b - a) });
-    // The new gap(s) next to the moving box…
-    if (sp.kind === 'between' || sp.kind === 'after') out.push(seg(sp.L[p] + sp.L[s], box[p], crossMid(sp.L, box, axis)));
-    if (sp.kind === 'between' || sp.kind === 'before') out.push(seg(box[p] + box[s], sp.R[p], crossMid(box, sp.R, axis)));
-    // …and the existing gap it matches.
-    if (sp.ref) out.push(seg(sp.ref.a[p] + sp.ref.a[s], sp.ref.b[p], crossMid(sp.ref.a, sp.ref.b, axis)));
-    return out;
-  }
 
   /** Screen rects of the spacing handles: one pink pill per gap of the selected row/column. */
   function gapHandles() {
@@ -2546,79 +2273,22 @@
   window.addEventListener('blur', closeMenu);
   window.addEventListener('resize', closeMenu);
 
-  /** Paste commands for menus — only when Cutout can read the clipboard itself (native app). */
-  const pasteMenuItems = () => (Platform.canReadClipboard ? [
-    { label: 'Paste', key: 'Ctrl+V', run: () => pasteFromButton() },
-  ] : []);
-  const artboardMenu = () => [
-    { label: 'Copy artboard', key: 'Ctrl+C', run: () => { state.selected.clear(); state.active = null; state.sel = null; changed(); copy(false); } },
-    ...pasteMenuItems(),
-    // (in a host, the host's own button (the plugin's Done) ends the session; Ctrl+S still does)
-    ...(Host ? [] : ['-', { label: 'Save', key: 'Ctrl+S', run: () => save(false) }, { label: 'Save as…', key: 'Ctrl+Shift+S', run: () => save(true) }]),
-    '-',
-    { label: 'Canvas size…', key: 'Ctrl+Alt+C', run: openCanvasDialog },
-    { label: 'Image size…', key: 'Ctrl+Alt+I', run: openImageDialog },
-    { label: 'Trim to content', key: 'Ctrl+Alt+T', run: trimArtboard },
-    { label: 'Fit to layers', key: 'Ctrl+Alt+F', run: fitArtboard },
-  ];
-  const layerMenu = () => {
-    const l = activeLayer(), one = state.selected.size === 1;
-    return [
-      { label: 'Copy', key: 'Ctrl+C', run: () => copy(false) },
-      { label: 'Cut', key: 'Ctrl+X', run: () => copy(true) },
-      { label: 'Duplicate', run: duplicateSelected },
-      { label: 'Rename', key: 'F2', disabled: !one, run: () => startRename(l.id) },
-      { label: 'Delete', key: 'Del', run: deleteSelectedLayers },
-      '-',
-      { label: 'Original size', disabled: !state.layers.some(x => state.selected.has(x.id) && isScaled(x)), run: originalSize },
-      { label: 'Flatten', key: 'Ctrl+E', disabled: state.selected.size < 2, run: flattenSelected },
-      '-',
-      { label: 'Flip horizontal', key: 'Shift+H', run: () => transformLayers('h') },
-      { label: 'Flip vertical', key: 'Shift+V', run: () => transformLayers('v') },
-      { label: 'Rotate 90° right', run: () => transformLayers('cw') },
-      { label: 'Rotate 90° left', run: () => transformLayers('ccw') },
-      { label: 'Straighten', run: straighten },
-      '-',
-      { label: 'Shrink to content', run: shrinkToContent },
-      { label: 'Clear corners', run: clearCorners },
-      '-',
-      ...(can('saveFile') ? [{ label: 'Save layer as…', disabled: !one, run: () => saveCanvasAs(l.canvas, l.name) }] : []),
-      { label: 'Fit artboard to layer', disabled: !one, run: () => setArtboardRect(layerRect(l)) },
-      '-',
-      { label: 'Bring to front', key: 'Ctrl+Shift+]', run: () => arrange('top') },
-      { label: 'Bring forward', key: 'Ctrl+]', run: () => arrange('up') },
-      { label: 'Send backward', key: 'Ctrl+[', run: () => arrange('down') },
-      { label: 'Send to back', key: 'Ctrl+Shift+[', run: () => arrange('bottom') },
-      '-',
-      { label: l && !l.visible ? 'Show' : 'Hide', disabled: !l, run: () => { pushHistory(); for (const id of state.selected) { const x = getLayer(id); if (x) x.visible = !l.visible; } changed(); } },
-    ];
-  };
-  const selectionMenu = () => [
-    { label: 'Copy', key: 'Ctrl+C', run: () => copy(false) },
-    { label: 'Cut', key: 'Ctrl+X', run: () => copy(true) },
-    { label: 'Copy to new layer', key: 'Ctrl+J', run: () => selToLayer(false) },
-    { label: 'Cut to new layer', key: 'Ctrl+Shift+J', run: () => selToLayer(true) },
-    '-',
-    { label: 'Delete pixels', key: 'Del', run: deleteSelectionPixels },
-    { label: 'Fill with color', key: 'Alt+Backspace', run: () => fillSelection('color') },
-    { label: 'Smart fill', key: 'Shift+Backspace', run: () => fillSelection('smart') },
-    { label: 'Invert selection', key: 'Ctrl+Shift+I', run: invertSelection },
-    { label: 'Shrink to content', run: shrinkToContent },
-    { label: 'Straighten', run: straighten },
-    { label: 'Clear corners', run: clearCorners },
-    '-',
-    ...(can('saveFile') ? [{ label: 'Save selection as…', run: saveSelectionAs }] : []),
-    { label: 'Trim to selection', run: trimToSelection },
-    '-',
-    { label: 'Deselect', key: 'Ctrl+D', run: deselect },
-  ];
-  const emptyMenu = () => [
-    ...pasteMenuItems(),
-    { label: 'Open…', key: 'Ctrl+O', run: () => openFiles() },
-    '-',
-    { label: 'Zoom to fit', key: 'Ctrl+0', run: () => fitView(false) },
-    { label: 'Canvas size…', key: 'Ctrl+Alt+C', run: openCanvasDialog },
-  ];
+  /* The right-click menus: lists of commands from the table (CMDS, further down), which holds each
+   * one's label, shortcut and what it runs. '-' is a divider. */
+  const artboardMenu = () => menuOf(['copyArtboard', 'paste', '-', 'save', 'saveAs', '-', 'canvasSize', 'imageSize', 'trim', 'fit']);
+  const layerMenu = () => menuOf([
+    'copy', 'cut', 'duplicate', 'rename', 'deleteLayers', '-',
+    'originalSize', 'flatten', '-',
+    'flipH', 'flipV', 'rotateRight', 'rotateLeft', 'straighten', '-',
+    'shrinkToContent', 'clearCorners', '-',
+    'saveLayerAs', 'fitArtboardToLayer', '-',
+    'bringToFront', 'bringForward', 'sendBackward', 'sendToBack', '-',
+    'toggleVisible',
+  ]);
+  /** The less-used selection commands: the end of the right-click menu, and the More menu (one group there). */
+  const SEL_MORE = ['invert', 'shrinkToContent', 'straighten', 'clearCorners'], SEL_OUT = ['saveSelectionAs', 'cropToSel'];
+  const selectionMenu = () => menuOf(['copy', 'cut', 'copyToLayer', 'cutToLayer', '-', 'selDelete', 'fillColor', 'smartFill', ...SEL_MORE, '-', ...SEL_OUT, '-', 'deselect']);
+  const emptyMenu = () => menuOf(['paste', 'open', '-', 'zoomFit', 'canvasSize']);
 
   /* ---------- theme: System (follows Windows) / Light / Dark */
   const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -2761,16 +2431,7 @@
   $('#selMore').addEventListener('click', e => {
     if (closeMenu()) return; // second click closes it
     const r = e.currentTarget.getBoundingClientRect(), kb = { opener: e.currentTarget, keyboard: e.detail === 0 };
-    showMenu([
-      { label: 'Invert selection', key: 'Ctrl+Shift+I', run: invertSelection },
-      { label: 'Shrink to content', run: shrinkToContent },
-      { label: 'Straighten', run: straighten },
-      { label: 'Clear corners', run: clearCorners },
-      { label: 'Save selection as…', run: saveSelectionAs },
-      { label: 'Trim to selection', run: trimToSelection },
-      '-',
-      { label: 'Deselect', key: 'Ctrl+D', run: deselect },
-    ], r.left, r.bottom + 4, kb);
+    showMenu(menuOf([...SEL_MORE, ...SEL_OUT, '-', 'deselect']), r.left, r.bottom + 4, kb);
   });
   /** The canvas's right-click menu without a pointer (Menu key, Shift+F10, Control+Return): the menu
    *  for the pixel selection, else the selected layer, else the artboard, in the middle of the canvas. */
@@ -2813,7 +2474,7 @@
     try { vc.setPointerCapture(e.pointerId); } catch (_) { /* not capturable */ }
     dragStep = null;
     const p = screenPt(e), d = toDoc(p), px = pixel(d);
-    if (e.button === 1 || spaceDown || state.tool === 'hand') {
+    if (e.button === 1 || spaceDown) {
       drag = { kind: 'pan', sx: p.x, sy: p.y, ox: view.ox, oy: view.oy };
       updateCursor();
       e.preventDefault();
@@ -2973,7 +2634,6 @@
   function onPointerMove(e) {
     const p = screenPt(e), d = toDoc(p), px = pixel(d);
     lastMouse = p;
-    updateStatus(px);
     // The button was released where the window couldn't see it (e.g. after switching apps mid-drag)
     if (drag && e.pointerType === 'mouse' && e.buttons === 0) endDrag();
     if (!drag) {
@@ -2988,190 +2648,203 @@
       return;
     }
     if (drag.kind === 'erase') { eraseTo(drag, d); return; }
-    switch (drag.kind) {
-      case 'gapDrag': {
-        const delta = (drag.axis === 'x' ? p.x - drag.sp.x : p.y - drag.sp.y) / view.s;
-        const v = Math.max(0, Math.round(drag.g0 + delta));
-        if (!drag.moved && v !== drag.g0) { dragHistory(); drag.moved = true; }
-        if (!drag.moved) break;
-        const run = selectionRun();
-        if (run) { setRunGap(run, v); guides = runGapGuides(selectionRun() || run); }
-        updateChrome();
-        requestRender();
-        break;
-      }
-      case 'scale': {
-        const l = getLayer(drag.id);
-        if (!l) break;
-        const o = drag.orig, hd = drag.handle, corner = hd.length === 2;
-        const k = e.altKey ? 2 : 1; // Alt: scale from the center
-        const dx = ((p.x - drag.sp.x) / view.s) * k, dy = ((p.y - drag.sp.y) / view.s) * k;
-        let w = o.w, h = o.h;
-        if (hd.includes('e')) w = o.w + dx;
-        if (hd.includes('w')) w = o.w - dx;
-        if (hd.includes('s')) h = o.h + dy;
-        if (hd.includes('n')) h = o.h - dy;
-        if (corner && !e.shiftKey) {
-          // Corners keep proportions (Shift = free). Follow whichever axis moved more.
-          const f = Math.abs(w / o.w - 1) > Math.abs(h / o.h - 1) ? w / o.w : h / o.h;
-          w = o.w * f;
-          h = o.h * f;
-        } else if (!corner && e.shiftKey) {
-          // Shift on a side keeps proportions, growing evenly on the other axis.
-          if (hd === 'e' || hd === 'w') h = o.h * (w / o.w); else w = o.w * (h / o.h);
-        }
-        w = Math.max(1, Math.round(w));
-        h = Math.max(1, Math.round(h));
-        let x, y;
-        if (e.altKey) {
-          x = o.x + (o.w - w) / 2;
-          y = o.y + (o.h - h) / 2;
-        } else {
-          x = hd.includes('w') ? o.x + o.w - w : hd.includes('e') ? o.x : o.x + (o.w - w) / 2;
-          y = hd.includes('n') ? o.y + o.h - h : hd.includes('s') ? o.y : o.y + (o.h - h) / 2;
-        }
-        // Smart guides: snap the edge(s) being dragged to other layers and the artboard.
-        guides = [];
-        if (!e.ctrlKey && !e.metaKey && !e.altKey && drag.snap) { // Ctrl (⌘ on Mac) turns snapping off
-          const thr = SNAP_PX * dpr / view.s, horiz = hd.includes('e') || hd.includes('w'), vert = hd.includes('n') || hd.includes('s');
-          const sx = horiz ? bestSnap([hd.includes('e') ? x + w : x], drag.snap.xs, thr) : null;
-          let sy = vert ? bestSnap([hd.includes('s') ? y + h : y], drag.snap.ys, thr) : null;
-          const prop = (corner && !e.shiftKey) || (!corner && e.shiftKey);
-          if (prop && sx && sy) sy = null; // proportional: one axis drives the other
-          if (sx) {
-            if (hd.includes('e')) w = Math.max(1, Math.round(w + sx.delta));
-            else { w = Math.max(1, Math.round(w - sx.delta)); x = o.x + o.w - w; }
-            if (prop) { h = Math.max(1, Math.round(o.h * (w / o.w))); y = hd.includes('n') ? o.y + o.h - h : hd.includes('s') ? o.y : o.y + (o.h - h) / 2; }
-          }
-          if (sy) {
-            if (hd.includes('s')) h = Math.max(1, Math.round(h + sy.delta));
-            else { h = Math.max(1, Math.round(h - sy.delta)); y = o.y + o.h - h; }
-            if (prop) { w = Math.max(1, Math.round(o.w * (h / o.h))); x = hd.includes('w') ? o.x + o.w - w : hd.includes('e') ? o.x : o.x + (o.w - w) / 2; }
-          }
-          const fin = { x: Math.round(x), y: Math.round(y), w, h };
-          if (sx) guides.push(guideFor('x', sx, fin));
-          if (sy) guides.push(guideFor('y', sy, fin));
-        }
-        if (!drag.moved && (w !== o.w || h !== o.h)) { dragHistory(); drag.moved = true; }
-        if (!drag.moved) break;
-        l.x = Math.round(x);
-        l.y = Math.round(y);
-        l.dw = w;
-        l.dh = h;
-        updateLayerFields();
-        requestRender();
-        break;
-      }
-      case 'wandDrag': {
-        // Sketch-style: hold and drag away from the click to set tolerance live.
-        const dist = Math.hypot(p.x - drag.sp.x, p.y - drag.sp.y) / dpr;
-        if (!drag.moved && dist < 4) break;
-        drag.moved = true;
-        drag.dist = dist;
-        setWandTolerance(Math.round(clamp(dist, 0, 255)));
-        requestRender();
-        break;
-      }
-      case 'abResize': {
-        const o = drag.orig, hd = drag.handle;
-        const dx = Math.round((p.x - drag.sp.x) / view.s), dy = Math.round((p.y - drag.sp.y) / view.s);
-        let x0 = 0, y0 = 0, x1 = o.w, y1 = o.h;
-        if (hd.includes('w')) x0 = Math.min(dx, o.w - 1);
-        if (hd.includes('e')) x1 = Math.max(o.w + dx, 1);
-        if (hd.includes('n')) y0 = Math.min(dy, o.h - 1);
-        if (hd.includes('s')) y1 = Math.max(o.h + dy, 1);
-        if (!drag.moved && (x0 || y0 || x1 !== o.w || y1 !== o.h)) { dragHistory(); drag.moved = true; }
-        if (!drag.moved) break;
-        // The artboard always starts at 0,0 – moving its left/top edge shifts the content instead.
-        state.artboard.w = x1 - x0;
-        state.artboard.h = y1 - y0;
-        for (const it of drag.layers) { it.l.x = it.x - x0; it.l.y = it.y - y0; }
-        if (o.sel) state.sel = { ...o.sel, x: o.sel.x - x0, y: o.sel.y - y0 };
-        if (!('origin' in drag)) drag.origin = state.artboard.origin; // as the drag began
-        shiftOrigin(x0, y0, drag.origin);
-        userView();
-        view.ox = o.ox + x0 * view.s;
-        view.oy = o.oy + y0 * view.s;
-        updateArtboardFields();
-        requestRender();
-        break;
-      }
-      case 'pan':
-        userView();
-        view.ox = drag.ox + (p.x - drag.sx);
-        view.oy = drag.oy + (p.y - drag.sy);
-        requestRender();
-        break;
-      case 'move': {
-        let dx = Math.round(d.x - drag.start.x), dy = Math.round(d.y - drag.start.y);
-        let lockX = false, lockY = false;
-        if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) { dy = 0; lockY = true; } else { dx = 0; lockX = true; } } // axis lock
-        if (!drag.moved && (dx || dy)) {
-          if (!drag.pushed) dragHistory();
-          drag.moved = true;
-        }
-        if (drag.moved) {
-          // Smart guides: snap the moving box's edges/center to other layers and the artboard.
-          guides = [];
-          if (!e.ctrlKey && !e.metaKey && drag.snap) { // Ctrl (⌘ on Mac) turns snapping off
-            const box = { x: drag.box.x + dx, y: drag.box.y + dy, w: drag.box.w, h: drag.box.h };
-            const thr = SNAP_PX * dpr / view.s;
-            let sx = lockX ? null : bestSnap([box.x, box.x + box.w / 2, box.x + box.w], drag.snap.xs, thr);
-            let sy = lockY ? null : bestSnap([box.y, box.y + box.h / 2, box.y + box.h], drag.snap.ys, thr);
-            // Equal spacing competes with edge alignment on each axis; the closer one wins.
-            let gx = lockX ? null : spacingSnap('x', box, drag.rects, drag.gaps.x, thr);
-            let gy = lockY ? null : spacingSnap('y', box, drag.rects, drag.gaps.y, thr);
-            if (gx && sx && Math.abs(sx.delta) <= Math.abs(gx.delta)) gx = null; else if (gx) sx = null;
-            if (gy && sy && Math.abs(sy.delta) <= Math.abs(gy.delta)) gy = null; else if (gy) sy = null;
-            const ax = sx || gx, ay = sy || gy;
-            if (ax) dx = Math.round(dx + ax.delta);
-            if (ay) dy = Math.round(dy + ay.delta);
-            const fin = { x: drag.box.x + dx, y: drag.box.y + dy, w: drag.box.w, h: drag.box.h };
-            if (sx) guides.push(guideFor('x', sx, fin));
-            if (sy) guides.push(guideFor('y', sy, fin));
-            if (gx) guides.push(...gapGuides('x', gx, fin));
-            if (gy) guides.push(...gapGuides('y', gy, fin));
-          }
-          for (const o of drag.orig) { const l = getLayer(o.id); if (l) { l.x = o.x + dx; l.y = o.y + dy; } }
-          requestRender();
-        }
-        break;
-      }
-      case 'marquee': {
-        let cx = Math.round(d.x), cy = Math.round(d.y);
-        const { mqW, mqH } = state.opts;
-        if (drag.style === 'size') {
-          drag.start = { x: cx, y: cy };
-          drag.cur = { x: cx + mqW, y: cy + mqH };
-        } else {
-          let rw = 0, rh = 0;
-          if (drag.style === 'ratio') { rw = mqW; rh = mqH; }
-          else if (e.shiftKey && drag.mode === 'replace') { rw = 1; rh = 1; } // Shift while dragging = square
-          if (rw && rh) {
-            const dx = cx - drag.start.x, dy = cy - drag.start.y;
-            const k = Math.max(Math.abs(dx) / rw, Math.abs(dy) / rh);
-            cx = drag.start.x + Math.sign(dx || 1) * Math.round(k * rw);
-            cy = drag.start.y + Math.sign(dy || 1) * Math.round(k * rh);
-          }
-          drag.cur = { x: cx, y: cy };
-        }
-        const r = marqueeRect(drag);
-        $('#selSize').textContent = `${r.w} × ${r.h}`;
-        requestRender();
-        break;
-      }
-      case 'rubber': {
-        drag.cur = d;
-        if (Math.hypot(p.x - drag.sp.x, p.y - drag.sp.y) > 3 * dpr) drag.moved = true;
-        if (!drag.moved) break;
-        const r = dragRect(drag), next = new Set(drag.base);
-        for (const l of state.layers) if (l.visible && rectIntersect(layerRect(l), r)) next.add(l.id);
-        state.selected = next;
-        state.active = [...next].pop() ?? null;
-        requestRender();
-        break;
-      }
+    const move = DRAG_MOVES[drag.kind];
+    if (move) move(e, p, d);
+  }
+  /** What a pointer move does during each kind of drag (the eraser has eraseTo). Each gets the event,
+   *  the pointer in device pixels (p) and in document pixels (d). */
+  const DRAG_MOVES = {
+    gapDrag: moveGapDrag,
+    scale: moveScale,
+    wandDrag: moveWandTolerance,
+    abResize: moveArtboardResize,
+    pan: movePan,
+    move: moveLayers,
+    marquee: moveMarquee,
+    rubber: moveRubberBand,
+  };
+  /** A spacing handle: every gap in the selected row or column follows. */
+  function moveGapDrag(e, p, d) {
+    const delta = (drag.axis === 'x' ? p.x - drag.sp.x : p.y - drag.sp.y) / view.s;
+    const v = Math.max(0, Math.round(drag.g0 + delta));
+    if (!drag.moved && v !== drag.g0) { dragHistory(); drag.moved = true; }
+    if (!drag.moved) return;
+    const run = selectionRun();
+    if (run) { setRunGap(run, v); guides = runGapGuides(selectionRun() || run); }
+    updateChrome();
+    requestRender();
+  }
+  /** A scale handle on a layer (Shift: proportions on a side, free at a corner; Alt: from the center), snapping its moving edges. */
+  function moveScale(e, p, d) {
+    const l = getLayer(drag.id);
+    if (!l) return;
+    const o = drag.orig, hd = drag.handle, corner = hd.length === 2;
+    const k = e.altKey ? 2 : 1; // Alt: scale from the center
+    const dx = ((p.x - drag.sp.x) / view.s) * k, dy = ((p.y - drag.sp.y) / view.s) * k;
+    let w = o.w, h = o.h;
+    if (hd.includes('e')) w = o.w + dx;
+    if (hd.includes('w')) w = o.w - dx;
+    if (hd.includes('s')) h = o.h + dy;
+    if (hd.includes('n')) h = o.h - dy;
+    if (corner && !e.shiftKey) {
+      // Corners keep proportions (Shift = free). Follow whichever axis moved more.
+      const f = Math.abs(w / o.w - 1) > Math.abs(h / o.h - 1) ? w / o.w : h / o.h;
+      w = o.w * f;
+      h = o.h * f;
+    } else if (!corner && e.shiftKey) {
+      // Shift on a side keeps proportions, growing evenly on the other axis.
+      if (hd === 'e' || hd === 'w') h = o.h * (w / o.w); else w = o.w * (h / o.h);
     }
+    w = Math.max(1, Math.round(w));
+    h = Math.max(1, Math.round(h));
+    let x, y;
+    if (e.altKey) {
+      x = o.x + (o.w - w) / 2;
+      y = o.y + (o.h - h) / 2;
+    } else {
+      x = hd.includes('w') ? o.x + o.w - w : hd.includes('e') ? o.x : o.x + (o.w - w) / 2;
+      y = hd.includes('n') ? o.y + o.h - h : hd.includes('s') ? o.y : o.y + (o.h - h) / 2;
+    }
+    // Smart guides: snap the edge(s) being dragged to other layers and the artboard.
+    guides = [];
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && drag.snap) { // Ctrl (⌘ on Mac) turns snapping off
+      const thr = SNAP_PX * dpr / view.s, horiz = hd.includes('e') || hd.includes('w'), vert = hd.includes('n') || hd.includes('s');
+      const sx = horiz ? bestSnap([hd.includes('e') ? x + w : x], drag.snap.xs, thr) : null;
+      let sy = vert ? bestSnap([hd.includes('s') ? y + h : y], drag.snap.ys, thr) : null;
+      const prop = (corner && !e.shiftKey) || (!corner && e.shiftKey);
+      if (prop && sx && sy) sy = null; // proportional: one axis drives the other
+      if (sx) {
+        if (hd.includes('e')) w = Math.max(1, Math.round(w + sx.delta));
+        else { w = Math.max(1, Math.round(w - sx.delta)); x = o.x + o.w - w; }
+        if (prop) { h = Math.max(1, Math.round(o.h * (w / o.w))); y = hd.includes('n') ? o.y + o.h - h : hd.includes('s') ? o.y : o.y + (o.h - h) / 2; }
+      }
+      if (sy) {
+        if (hd.includes('s')) h = Math.max(1, Math.round(h + sy.delta));
+        else { h = Math.max(1, Math.round(h - sy.delta)); y = o.y + o.h - h; }
+        if (prop) { w = Math.max(1, Math.round(o.w * (h / o.h))); x = hd.includes('w') ? o.x + o.w - w : hd.includes('e') ? o.x : o.x + (o.w - w) / 2; }
+      }
+      const fin = { x: Math.round(x), y: Math.round(y), w, h };
+      if (sx) guides.push(guideFor('x', sx, fin));
+      if (sy) guides.push(guideFor('y', sy, fin));
+    }
+    if (!drag.moved && (w !== o.w || h !== o.h)) { dragHistory(); drag.moved = true; }
+    if (!drag.moved) return;
+    l.x = Math.round(x);
+    l.y = Math.round(y);
+    l.dw = w;
+    l.dh = h;
+    updateLayerFields();
+    requestRender();
+  }
+  /** The wand dragged after a click: the distance sets the tolerance live. */
+  function moveWandTolerance(e, p, d) {
+    // Sketch-style: hold and drag away from the click to set tolerance live.
+    const dist = Math.hypot(p.x - drag.sp.x, p.y - drag.sp.y) / dpr;
+    if (!drag.moved && dist < 4) return;
+    drag.moved = true;
+    drag.dist = dist;
+    setWandTolerance(Math.round(clamp(dist, 0, 255)));
+    requestRender();
+  }
+  /** An artboard edge or corner. */
+  function moveArtboardResize(e, p, d) {
+    const o = drag.orig, hd = drag.handle;
+    const dx = Math.round((p.x - drag.sp.x) / view.s), dy = Math.round((p.y - drag.sp.y) / view.s);
+    let x0 = 0, y0 = 0, x1 = o.w, y1 = o.h;
+    if (hd.includes('w')) x0 = Math.min(dx, o.w - 1);
+    if (hd.includes('e')) x1 = Math.max(o.w + dx, 1);
+    if (hd.includes('n')) y0 = Math.min(dy, o.h - 1);
+    if (hd.includes('s')) y1 = Math.max(o.h + dy, 1);
+    if (!drag.moved && (x0 || y0 || x1 !== o.w || y1 !== o.h)) { dragHistory(); drag.moved = true; }
+    if (!drag.moved) return;
+    // The artboard always starts at 0,0 – moving its left/top edge shifts the content instead.
+    state.artboard.w = x1 - x0;
+    state.artboard.h = y1 - y0;
+    for (const it of drag.layers) { it.l.x = it.x - x0; it.l.y = it.y - y0; }
+    if (o.sel) state.sel = { ...o.sel, x: o.sel.x - x0, y: o.sel.y - y0 };
+    if (!('origin' in drag)) drag.origin = state.artboard.origin; // as the drag began
+    shiftOrigin(x0, y0, drag.origin);
+    userView();
+    view.ox = o.ox + x0 * view.s;
+    view.oy = o.oy + y0 * view.s;
+    updateArtboardFields();
+    requestRender();
+  }
+  /** Space held, or the middle button: the view follows. */
+  function movePan(e, p, d) {
+      userView();
+      view.ox = drag.ox + (p.x - drag.sx);
+      view.oy = drag.oy + (p.y - drag.sy);
+      requestRender();
+  }
+  /** Layers moved (Shift: one direction), snapping to edges, centers and equal spacing. */
+  function moveLayers(e, p, d) {
+    let dx = Math.round(d.x - drag.start.x), dy = Math.round(d.y - drag.start.y);
+    let lockX = false, lockY = false;
+    if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) { dy = 0; lockY = true; } else { dx = 0; lockX = true; } } // axis lock
+    if (!drag.moved && (dx || dy)) {
+      if (!drag.pushed) dragHistory();
+      drag.moved = true;
+    }
+    if (drag.moved) {
+      // Smart guides: snap the moving box's edges/center to other layers and the artboard.
+      guides = [];
+      if (!e.ctrlKey && !e.metaKey && drag.snap) { // Ctrl (⌘ on Mac) turns snapping off
+        const box = { x: drag.box.x + dx, y: drag.box.y + dy, w: drag.box.w, h: drag.box.h };
+        const thr = SNAP_PX * dpr / view.s;
+        let sx = lockX ? null : bestSnap([box.x, box.x + box.w / 2, box.x + box.w], drag.snap.xs, thr);
+        let sy = lockY ? null : bestSnap([box.y, box.y + box.h / 2, box.y + box.h], drag.snap.ys, thr);
+        // Equal spacing competes with edge alignment on each axis; the closer one wins.
+        let gx = lockX ? null : spacingSnap('x', box, drag.rects, drag.gaps.x, thr);
+        let gy = lockY ? null : spacingSnap('y', box, drag.rects, drag.gaps.y, thr);
+        if (gx && sx && Math.abs(sx.delta) <= Math.abs(gx.delta)) gx = null; else if (gx) sx = null;
+        if (gy && sy && Math.abs(sy.delta) <= Math.abs(gy.delta)) gy = null; else if (gy) sy = null;
+        const ax = sx || gx, ay = sy || gy;
+        if (ax) dx = Math.round(dx + ax.delta);
+        if (ay) dy = Math.round(dy + ay.delta);
+        const fin = { x: drag.box.x + dx, y: drag.box.y + dy, w: drag.box.w, h: drag.box.h };
+        if (sx) guides.push(guideFor('x', sx, fin));
+        if (sy) guides.push(guideFor('y', sy, fin));
+        if (gx) guides.push(...gapGuides('x', gx, fin));
+        if (gy) guides.push(...gapGuides('y', gy, fin));
+      }
+      for (const o of drag.orig) { const l = getLayer(o.id); if (l) { l.x = o.x + dx; l.y = o.y + dy; } }
+      requestRender();
+    }
+  }
+  /** A marquee being drawn (Free, Aspect ratio, Exact size; Shift: a square). */
+  function moveMarquee(e, p, d) {
+    let cx = Math.round(d.x), cy = Math.round(d.y);
+    const { mqW, mqH } = state.opts;
+    if (drag.style === 'size') {
+      drag.start = { x: cx, y: cy };
+      drag.cur = { x: cx + mqW, y: cy + mqH };
+    } else {
+      let rw = 0, rh = 0;
+      if (drag.style === 'ratio') { rw = mqW; rh = mqH; }
+      else if (e.shiftKey && drag.mode === 'replace') { rw = 1; rh = 1; } // Shift while dragging = square
+      if (rw && rh) {
+        const dx = cx - drag.start.x, dy = cy - drag.start.y;
+        const k = Math.max(Math.abs(dx) / rw, Math.abs(dy) / rh);
+        cx = drag.start.x + Math.sign(dx || 1) * Math.round(k * rw);
+        cy = drag.start.y + Math.sign(dy || 1) * Math.round(k * rh);
+      }
+      drag.cur = { x: cx, y: cy };
+    }
+    const r = marqueeRect(drag);
+    $('#selSize').textContent = `${r.w} × ${r.h}`;
+    requestRender();
+  }
+  /** A box dragged on empty canvas: it selects the layers it touches. */
+  function moveRubberBand(e, p, d) {
+    drag.cur = d;
+    if (Math.hypot(p.x - drag.sp.x, p.y - drag.sp.y) > 3 * dpr) drag.moved = true;
+    if (!drag.moved) return;
+    const r = dragRect(drag), next = new Set(drag.base);
+    for (const l of state.layers) if (l.visible && rectIntersect(layerRect(l), r)) next.add(l.id);
+    state.selected = next;
+    state.active = [...next].pop() ?? null;
+    requestRender();
   }
 
   /* ---------- auto-scroll: a marquee, a layer move or a rubber band dragged to the edge of the view
@@ -3244,6 +2917,11 @@
 
   function endDrag() {
     if (!drag) return;
+    // Scaled past the browser's canvas limit: the layer goes back to how it was (like Esc)
+    if (drag.kind === 'scale') {
+      const l = getLayer(drag.id);
+      if (l && l.dw && tooLarge(l.dw, l.dh)) { cancelDrag(); toast('Too large to scale'); return; }
+    }
     const d = drag;
     drag = null;
     dragStep = null;
@@ -3296,9 +2974,6 @@
       lastMouse = null;
       if (hoverId != null) hoverId = null;
       requestRender(); // also hides the eraser outline
-      $('#cursorPos').textContent = '';
-      $('#cursorColor').textContent = '';
-      $('#cursorChip').style.visibility = 'hidden';
     }
   });
 
@@ -3319,25 +2994,8 @@
     }
   }, { passive: false });
 
-  /** I key: the system eyedropper (with magnifier) — picks from anywhere on screen. */
-  function pickFromScreen() {
-    if (!window.EyeDropper) { const i = $$('.fill-color').find(x => x.offsetParent); if (i) i.click(); return; }
-    new window.EyeDropper().open().then(r => {
-      setFillColor(r.sRGBHex);
-      savePrefs();
-      toast(`Fill color ${r.sRGBHex.toUpperCase()}`);
-    }, () => { /* cancelled */ });
-  }
 
-  function updateStatus(px) {
-    $('#cursorPos').textContent = `${px.x}, ${px.y}`;
-    const c = sampleColor(px.x, px.y);
-    $('#cursorChip').style.background = c ? c.hex : 'transparent';
-    $('#cursorChip').style.visibility = c ? 'visible' : 'hidden';
-    $('#cursorColor').textContent = c ? `${c.hex.toUpperCase()}${c.a < 255 ? ` · ${Math.round((c.a / 255) * 100)}%` : ''}` : 'Transparent';
-  }
-
-  const CURSORS = { pointer: 'default', marquee: 'crosshair', wand: 'crosshair', bucket: 'crosshair', eraser: 'crosshair', hand: 'grab' };
+  const CURSORS = { pointer: 'default', marquee: 'crosshair', wand: 'crosshair', bucket: 'crosshair', eraser: 'crosshair' };
   function updateCursor() {
     if (drag && drag.kind === 'pan') vc.style.cursor = 'grabbing';
     else if (spaceDown) vc.style.cursor = 'grab';
@@ -3383,7 +3041,7 @@
     }
     e.preventDefault();
     try { pasteCanvas(await blobToCanvas(item.getAsFile(), incomingSpace)); }
-    catch (_) { toast('Couldn’t read the image'); }
+    catch (e) { toast(e && e.tooLarge ? TOO_LARGE : 'Couldn’t read the image'); }
   });
 
   /* ======================================================================
@@ -3411,7 +3069,6 @@
     if (t.matches('textarea, [contenteditable="true"]')) return true;
     return t.matches('input') && !['checkbox', 'radio', 'color', 'button'].includes(t.type);
   }
-  const TOOL_KEYS = { v: 'pointer', m: 'marquee', w: 'wand', g: 'bucket', k: 'bucket', e: 'eraser' }; // pan: hold Space or scroll
 
   document.addEventListener('keydown', e => {
     if (!e.key || document.querySelector('dialog[open]')) return; // (autofill can send a keydown with no key)
@@ -3452,16 +3109,7 @@
     }
     // A shortcut the host also acts on (Figma: Ctrl+Alt+C copies properties) is the host's alone
     if (TAKEN_KEYS.size && TAKEN_KEYS.has([ctrl && 'Ctrl', alt && 'Alt', shift && 'Shift', key.length === 1 ? key.toUpperCase() : e.key].filter(Boolean).join('+'))) return;
-    if (ctrl && alt) {
-      if (key === 'c') openCanvasDialog();
-      else if (key === 'i') openImageDialog();
-      else if (key === 't') trimArtboard();
-      else if (key === 'f') fitArtboard();
-      else return;
-      e.preventDefault();
-      return;
-    }
-    if (ctrl) {
+    if (ctrl && !alt) {
       // Ctrl+Arrow: grow the pixel selection 1 px that way · Ctrl+Shift+Arrow: shrink it 1 px from that side.
       if (e.key.startsWith('Arrow')) {
         e.preventDefault();
@@ -3475,44 +3123,15 @@
       if (key === 'v') return; // Ctrl+V: handled by the paste event
       // Control+Return opens the canvas menu from the keyboard: Macs have no Menu key, and Shift+F10 is
       // a Windows convention. (The physical Control key, not ⌘.)
-      if (e.key === 'Enter' && e.ctrlKey && !e.metaKey && !alt && !shift) { e.preventDefault(); keyboardCanvasMenu(); return; }
-      if (key === 'z') shift ? redo() : undo();
-      else if (key === 'y') redo();
-      else if (key === 's') save(shift);
-      else if (key === 'c') copy(false);
-      else if (key === 'x') copy(true);
-      else if (key === 'a') selectAll();
-      else if (key === 'd') deselect();
-      else if (key === 'i' && shift) invertSelection();
-      else if (key === 'j') selToLayer(shift);
-      else if (key === 'o') openFiles();
-      else if (key === 'n') newDocument();
-      else if (key === 'e' && !shift) flattenSelected(); // as in Figma (it used to be a second Save as)
-      else if (code === 'Equal' || code === 'NumpadAdd') zoomStep(1);
-      else if (code === 'Minus' || code === 'NumpadSubtract') zoomStep(-1);
-      else if (code === 'Digit0' || code === 'Numpad0') fitView(false);
-      else if (code === 'Digit1' || code === 'Numpad1') zoom100();
-      else if (code === 'BracketRight') arrange(shift ? 'top' : 'up');
-      else if (code === 'BracketLeft') arrange(shift ? 'bottom' : 'down');
-      else return;
-      e.preventDefault();
-      return;
+      if (e.key === 'Enter' && e.ctrlKey && !e.metaKey && !shift) { e.preventDefault(); keyboardCanvasMenu(); return; }
     }
-    if (e.key === 'Delete' || e.key === 'Backspace') {
-      e.preventDefault();
-      if (alt) fillSelection('color');
-      else if (shift) fillSelection('smart'); // without a selection it says so (never deletes the layer)
-      else if (state.sel) deleteSelectionPixels();
-      else deleteSelectedLayers();
-      return;
-    }
-    if (e.key === 'F2') { // rename the selected layer (Windows convention)
-      e.preventDefault();
-      if (state.selected.size === 1) startRename([...state.selected][0]);
-      return;
-    }
+    // Every named command's shortcut is in the command table (CMDS)
+    const cmd = commandForKey({ ctrl, alt, shift, key: key.length === 1 ? key.toUpperCase() : e.key, code });
+    if (cmd) { e.preventDefault(); cmd.run(); return; }
+    if (ctrl) return;
     if (e.key === 'Escape') {
       if (closeMenu()) return;
+      if (fillBusy && cancelPatchFill()) return; // a running Smart fill stops first
       if (state.tool !== 'pointer') { state.sel = null; setTool('pointer'); changed(); return; } // leave pixel editing
       if (state.sel) { state.sel = null; changed(); return; }
       if (artboardSel) { artboardSel = false; changed(); return; }
@@ -3525,9 +3144,6 @@
       nudge(e.key === 'ArrowLeft' ? -n : e.key === 'ArrowRight' ? n : 0, e.key === 'ArrowUp' ? -n : e.key === 'ArrowDown' ? n : 0);
       return;
     }
-    if (!alt && key === 'i') { e.preventDefault(); pickFromScreen(); return; }
-    // Shift+H / Shift+V flip the selected layers (as in Figma) — checked before the H tool key.
-    if (shift && !alt && (key === 'h' || key === 'v')) { e.preventDefault(); transformLayers(key); return; }
     // [ and ] change the eraser size.
     if (state.tool === 'eraser' && (code === 'BracketLeft' || code === 'BracketRight')) {
       e.preventDefault();
@@ -3535,14 +3151,6 @@
       setEraserSize(s + (code === 'BracketRight' ? step : -step));
       return;
     }
-    // Align (Figma shortcuts): Alt+A/H/D left/center/right, Alt+W/V/S top/middle/bottom;
-    // Alt+Shift+H / Alt+Shift+V distribute spacing.
-    if (alt && state.selected.size) {
-      const ALIGN = { a: 'left', h: 'hcenter', d: 'right', w: 'top', v: 'vcenter', s: 'bottom' };
-      if (shift && (key === 'h' || key === 'v')) { e.preventDefault(); distributeLayers(key); return; }
-      if (!shift && ALIGN[key]) { e.preventDefault(); alignLayers(ALIGN[key]); return; }
-    }
-    if (!alt && TOOL_KEYS[key]) { setTool(TOOL_KEYS[key]); e.preventDefault(); }
   });
   document.addEventListener('keyup', e => {
     if (e.key === ' ') { spaceDown = false; updateCursor(); }
@@ -3700,33 +3308,151 @@
     i.addEventListener('change', e => { setFillColor(e.target.value); savePrefs(); e.target.blur(); });
   });
 
-  const COMMANDS = {
-    open: () => openFiles(),
-    paste: pasteFromButton,
-    undo, redo,
-    canvasSize: openCanvasDialog,
-    imageSize: openImageDialog,
-    trim: trimArtboard,
-    fit: fitArtboard,
-    copy: () => copy(false),
-    save: () => save(false),
-    originalSize,
-    flatten: flattenSelected,
-    selDelete: deleteSelectionPixels,
-    copyToLayer: () => selToLayer(false),
-    cutToLayer: () => selToLayer(true),
-    fillSel: () => fillSelection(),
-    invert: invertSelection,
-    cropToSel: trimToSelection,
-    deselect,
-    zoomIn: () => zoomStep(1),
-    zoomOut: () => zoomStep(-1),
-    zoomFit: () => fitView(false),
-    zoom100,
+  /* ======================================================================
+   * Commands: the one table of what Cutout can be told to do
+   * ====================================================================
+   * The key handler, the right-click menus, the More menu and the toolbar buttons (data-cmd in
+   * index.html) all read from here, so a command's name and shortcut are written once.
+   *   label     the name in menus (a function when it depends on the document)
+   *   key       its shortcut, written Windows-style ("Ctrl+Shift+S"); fmtKeys shows it the Mac way.
+   *             "Del" is Delete or Backspace; = - 0 1 [ ] are read from the key's position
+   *             (KEY_CODES), so they work on every keyboard layout and on the number pad
+   *   more      further shortcuts for the same command (not shown)
+   *   anyShift  the shortcut also works with Shift held, unless another command has that
+   *             combination (Shift+V flips, though V alone picks the Pointer)
+   *   keyLabel  a shortcut to show that arrives another way (Ctrl+V comes as a paste event), or
+   *             that belongs to a sibling command (Copy artboard shows Copy's)
+   *   keyIf     the shortcut applies only then; otherwise the key goes to the next command that
+   *             has it (Delete), or is left alone (Alt+A with nothing selected)
+   *   enabled   menus show the command switched off when this says no. Shortcuts don't ask: the
+   *             command itself says why it can't run ("Select two or more layers")
+   *   inMenus   left out of menus when this says no (Paste where the clipboard can't be read,
+   *             saving to a file inside a host)
+   *   run       what it does
+   * Tooltips are written in index.html; tests/page/command-tests.js checks they name the same
+   * shortcut. A host's taken keys (TAKEN_KEYS) are dropped before this table is asked.
+   * Not here, since they aren't commands with a name: Space (pan), Esc, the arrow keys (nudge,
+   * Ctrl+arrow grows the selection), [ and ] (eraser size), Control+Return (the canvas menu). */
+  const oneLayer = () => state.selected.size === 1;
+  const theLayer = () => (oneLayer() ? getLayer([...state.selected][0]) : null); // the one selected layer
+  const anyLayer = () => state.selected.size > 0;
+  const CMDS = {
+    // File and clipboard
+    new: { label: 'New', key: 'Ctrl+N', anyShift: true, run: newDocument },
+    open: { label: 'Open…', key: 'Ctrl+O', anyShift: true, run: () => openFiles() },
+    paste: { label: 'Paste', keyLabel: 'Ctrl+V', inMenus: () => Platform.canReadClipboard, run: () => pasteFromButton() },
+    copy: { label: 'Copy', key: 'Ctrl+C', anyShift: true, run: () => copy(false) },
+    cut: { label: 'Cut', key: 'Ctrl+X', anyShift: true, run: () => copy(true) },
+    copyArtboard: { label: 'Copy artboard', keyLabel: 'Ctrl+C', run: () => { state.selected.clear(); state.active = null; state.sel = null; changed(); copy(false); } },
+    // (in a host, the host's own button (the plugin's Done) ends the session; Ctrl+S still does)
+    save: { label: 'Save', key: 'Ctrl+S', inMenus: () => !Host, run: () => save(false) },
+    saveAs: { label: 'Save as…', key: 'Ctrl+Shift+S', inMenus: () => !Host, run: () => save(true) },
+    undo: { label: 'Undo', key: 'Ctrl+Z', run: undo },
+    redo: { label: 'Redo', key: 'Ctrl+Shift+Z', more: ['Ctrl+Y'], anyShift: true, run: redo },
+    // Layers
+    selectAll: { label: 'Select all', key: 'Ctrl+A', anyShift: true, run: selectAll },
+    deselect: { label: 'Deselect', key: 'Ctrl+D', anyShift: true, run: deselect },
+    duplicate: { label: 'Duplicate', run: duplicateSelected },
+    rename: { label: 'Rename', key: 'F2', anyShift: true, enabled: oneLayer, run: () => { if (oneLayer()) startRename([...state.selected][0]); } },
+    originalSize: { label: 'Original size', enabled: () => state.layers.some(x => state.selected.has(x.id) && (isScaled(x) || hostResizable(x))), run: originalSize },
+    flatten: { label: 'Flatten', key: 'Ctrl+E', enabled: () => state.selected.size >= 2 || !!flattenOne(), run: flattenSelected }, // as in Figma (Ctrl+Shift+E stays free)
+    flipH: { label: 'Flip horizontal', key: 'Shift+H', run: () => transformLayers('h') }, // as in Figma
+    flipV: { label: 'Flip vertical', key: 'Shift+V', run: () => transformLayers('v') },
+    rotateRight: { label: 'Rotate 90° right', run: () => transformLayers('cw') },
+    rotateLeft: { label: 'Rotate 90° left', run: () => transformLayers('ccw') },
+    saveLayerAs: { label: 'Save layer as…', inMenus: () => can('saveFile'), enabled: oneLayer, run: () => { const l = theLayer(); if (l) saveCanvasAs(l.canvas, l.name); } },
+    fitArtboardToLayer: { label: 'Fit artboard to layer', enabled: oneLayer, run: () => { const l = theLayer(); if (l) setArtboardRect(layerRect(l)); } },
+    bringToFront: { label: 'Bring to front', key: 'Ctrl+Shift+]', run: () => arrange('top') },
+    bringForward: { label: 'Bring forward', key: 'Ctrl+]', run: () => arrange('up') },
+    sendBackward: { label: 'Send backward', key: 'Ctrl+[', run: () => arrange('down') },
+    sendToBack: { label: 'Send to back', key: 'Ctrl+Shift+[', run: () => arrange('bottom') },
+    toggleVisible: {
+      label: () => { const l = activeLayer(); return l && !l.visible ? 'Show' : 'Hide'; },
+      enabled: () => !!activeLayer(),
+      run: () => { const l = activeLayer(); pushHistory(); for (const id of state.selected) { const x = getLayer(id); if (x) x.visible = !l.visible; } changed(); },
+    },
+    // Pixel selections. Delete with a selection deletes its pixels, otherwise the selected layers.
+    selDelete: { label: 'Delete pixels', key: 'Del', keyIf: () => !!state.sel, run: deleteSelectionPixels },
+    deleteLayers: { label: 'Delete', key: 'Del', run: deleteSelectedLayers },
+    copyToLayer: { label: 'Copy to new layer', key: 'Ctrl+J', run: () => selToLayer(false) },
+    cutToLayer: { label: 'Cut to new layer', key: 'Ctrl+Shift+J', run: () => selToLayer(true) },
+    fillSel: { label: 'Fill', run: () => fillSelection() }, // the Fill button: Color or Smart, as set next to it
+    fillColor: { label: 'Fill with color', key: 'Alt+Backspace', anyShift: true, run: () => fillSelection('color') },
+    smartFill: { label: 'Smart fill', key: 'Shift+Backspace', run: () => fillSelection('smart') }, // without a selection it says so (never deletes the layer)
+    invert: { label: 'Invert selection', key: 'Ctrl+Shift+I', run: invertSelection },
+    shrinkToContent: { label: 'Shrink to content', run: shrinkToContent },
+    straighten: { label: 'Straighten', run: straighten },
+    clearCorners: { label: 'Clear corners', run: clearCorners },
+    saveSelectionAs: { label: 'Save selection as…', inMenus: () => can('saveFile'), run: saveSelectionAs },
+    cropToSel: { label: 'Trim to selection', run: trimToSelection },
+    // Align (Figma's shortcuts), with layers selected
+    'align-left': { label: 'Align left', key: 'Alt+A', keyIf: anyLayer, run: () => alignLayers('left') },
+    'align-hcenter': { label: 'Align horizontal centers', key: 'Alt+H', keyIf: anyLayer, run: () => alignLayers('hcenter') },
+    'align-right': { label: 'Align right', key: 'Alt+D', keyIf: anyLayer, run: () => alignLayers('right') },
+    'align-top': { label: 'Align top', key: 'Alt+W', keyIf: anyLayer, run: () => alignLayers('top') },
+    'align-vcenter': { label: 'Align vertical centers', key: 'Alt+V', keyIf: anyLayer, run: () => alignLayers('vcenter') },
+    'align-bottom': { label: 'Align bottom', key: 'Alt+S', keyIf: anyLayer, run: () => alignLayers('bottom') },
+    'distribute-h': { label: 'Distribute horizontal spacing', key: 'Alt+Shift+H', keyIf: anyLayer, run: () => distributeLayers('h') },
+    'distribute-v': { label: 'Distribute vertical spacing', key: 'Alt+Shift+V', keyIf: anyLayer, run: () => distributeLayers('v') },
+    // Artboard and view
+    canvasSize: { label: 'Canvas size…', key: 'Ctrl+Alt+C', anyShift: true, run: openCanvasDialog },
+    imageSize: { label: 'Image size…', key: 'Ctrl+Alt+I', anyShift: true, run: openImageDialog },
+    trim: { label: 'Trim to content', key: 'Ctrl+Alt+T', anyShift: true, run: trimArtboard },
+    fit: { label: 'Fit to layers', key: 'Ctrl+Alt+F', anyShift: true, run: fitArtboard },
+    zoomIn: { label: 'Zoom in', key: 'Ctrl+=', anyShift: true, run: () => zoomStep(1) },
+    zoomOut: { label: 'Zoom out', key: 'Ctrl+-', anyShift: true, run: () => zoomStep(-1) },
+    zoomFit: { label: 'Zoom to fit', key: 'Ctrl+0', anyShift: true, run: () => fitView(false) },
+    zoom100: { label: 'Zoom to 100%', key: 'Ctrl+1', anyShift: true, run: zoom100 },
+    // Tools (pan: hold Space or scroll)
+    'tool-pointer': { label: 'Pointer', key: 'V', anyShift: true, run: () => setTool('pointer') },
+    'tool-marquee': { label: 'Marquee', key: 'M', anyShift: true, run: () => setTool('marquee') },
+    'tool-wand': { label: 'Magic wand', key: 'W', anyShift: true, run: () => setTool('wand') },
+    'tool-bucket': { label: 'Paint bucket', key: 'G', more: ['K'], anyShift: true, run: () => setTool('bucket') },
+    'tool-eraser': { label: 'Eraser', key: 'E', anyShift: true, run: () => setTool('eraser') },
   };
+  /** Keys read from their position on the keyboard (KeyboardEvent.code), not the character they type. */
+  const KEY_CODES = { '=': ['Equal', 'NumpadAdd'], '-': ['Minus', 'NumpadSubtract'], '0': ['Digit0', 'Numpad0'], '1': ['Digit1', 'Numpad1'], '[': ['BracketLeft'], ']': ['BracketRight'] };
+  const KEY_NAMES = { Del: ['Delete', 'Backspace'], Backspace: ['Delete', 'Backspace'] }; // either key does both
+  /** "Ctrl+Alt+Shift+<key>" (modifiers in that order) → the commands with that shortcut, in table order. */
+  const KEYMAP = new Map();
+  for (const c of Object.values(CMDS)) {
+    for (const spec of [c.key, ...(c.more || [])].filter(Boolean)) {
+      const parts = spec.split('+'), k = parts.pop();
+      const mods = ['Ctrl', 'Alt', 'Shift'].filter(m => parts.includes(m)).map(m => m + '+').join('');
+      for (const name of KEY_CODES[k] ? KEY_CODES[k].map(code => 'code:' + code) : KEY_NAMES[k] || [k]) {
+        if (!KEYMAP.has(mods + name)) KEYMAP.set(mods + name, []);
+        KEYMAP.get(mods + name).push(c);
+      }
+    }
+  }
+  /** The command for a key press, or null. `key` is the letter in capitals, or the key's name
+   *  ("Delete", "F2"); `code` its position. Exact combination first, then without Shift (anyShift). */
+  function commandForKey({ ctrl, alt, shift, key, code }) {
+    const find = (withShift, loose) => {
+      const mods = (ctrl ? 'Ctrl+' : '') + (alt ? 'Alt+' : '') + (withShift ? 'Shift+' : '');
+      for (const name of [key, 'code:' + code])
+        for (const c of KEYMAP.get(mods + name) || [])
+          if ((!loose || c.anyShift) && (!c.keyIf || c.keyIf())) return c;
+      return null;
+    };
+    return find(shift, false) || (shift ? find(false, true) : null);
+  }
+  /** Menu items for showMenu from a list of command ids ('-' is a divider; dividers left at an
+   *  end or doubled by a command that isn't offered here are dropped). */
+  function menuOf(ids) {
+    const items = [];
+    for (const id of ids) {
+      if (id === '-') { if (items.length && items[items.length - 1] !== '-') items.push('-'); continue; }
+      const c = CMDS[id];
+      if (c.inMenus && !c.inMenus()) continue;
+      items.push({ label: typeof c.label === 'function' ? c.label() : c.label, key: c.keyLabel || c.key, disabled: !!c.enabled && !c.enabled(), run: c.run });
+    }
+    if (items[items.length - 1] === '-') items.pop();
+    return items;
+  }
   document.addEventListener('click', e => {
     const b = e.target.closest('[data-cmd]');
-    if (b && !b.disabled && COMMANDS[b.dataset.cmd]) { COMMANDS[b.dataset.cmd](); return; }
+    if (b && !b.disabled && Object.hasOwn(CMDS, b.dataset.cmd)) { CMDS[b.dataset.cmd].run(); return; }
     const t = e.target.closest('#tools [data-tool]');
     if (t) setTool(t.dataset.tool);
   });
@@ -3761,7 +3487,7 @@
     // Align / distribute: Pointer tool with layers selected (distribute needs 3+).
     $('#alignProps').classList.toggle('show', state.tool === 'pointer' && state.selected.size > 0 && !state.sel);
     $$('#alignProps [data-distribute]').forEach(b => { b.disabled = state.selected.size < 3; });
-    $('#btnFlatten').disabled = state.selected.size < 2;
+    $('#btnFlatten').disabled = state.selected.size < 2 && !flattenOne();
     // Spacing field: the gap when all gaps are equal, "Mixed" otherwise; off unless the selection is a row/column.
     const run = state.tool === 'pointer' && !state.sel ? selectionRun() : null, gn = $('#gapNum');
     $('#spacingField').classList.toggle('disabled', !run);
@@ -3778,50 +3504,7 @@
   /* ---------- number fields with Sketch-style math
    * "60/2" → 30 · "(100+20)*2" → 240 · leading operator is relative: "*2", "/2", "+10"
    * "50%" → 50% of the current value · ↑/↓ nudge by 1, Shift+↑/↓ by 10.
-   * A tiny parser (numbers, + − * /, parentheses) — never eval(). */
-  function evalExpr(str, cur) {
-    let s = String(str).trim().replace(/[×x]/g, '*').replace(/÷/g, '/').replace(/,/g, '.');
-    if (!s) return NaN;
-    if (/^[*/+]/.test(s)) s = `(${cur})${s}`;
-    s = s.replace(/(\d*\.?\d+)\s*%/g, (_, n) => `(${cur}*${n}/100)`);
-    if (!/^[\d+\-*/().\s]+$/.test(s)) return NaN;
-    let i = 0;
-    const peek = () => { while (s[i] === ' ') i++; return s[i]; };
-    const num = () => {
-      peek();
-      const m = /^\d*\.?\d+/.exec(s.slice(i));
-      if (!m) throw new Error('number expected');
-      i += m[0].length;
-      return parseFloat(m[0]);
-    };
-    const factor = () => {
-      const c = peek();
-      if (c === '-') { i++; return -factor(); }
-      if (c === '+') { i++; return factor(); }
-      if (c === '(') { i++; const v = expr(); if (peek() !== ')') throw new Error(') expected'); i++; return v; }
-      return num();
-    };
-    const term = () => {
-      let v = factor();
-      for (;;) {
-        const c = peek();
-        if (c === '*') { i++; v *= factor(); } else if (c === '/') { i++; v /= factor(); } else return v;
-      }
-    };
-    const expr = () => {
-      let v = term();
-      for (;;) {
-        const c = peek();
-        if (c === '+') { i++; v += term(); } else if (c === '-') { i++; v -= term(); } else return v;
-      }
-    };
-    try {
-      const v = expr();
-      return peek() === undefined && Number.isFinite(v) ? v : NaN;
-    } catch (_) {
-      return NaN;
-    }
-  }
+   * A tiny parser (numbers, + − * /, parentheses), never eval(): evalExpr in cutout/expr.js. */
   /** Wires a text field: math on Enter/blur, ↑/↓ nudging, select-all on focus. */
   function numField(el, getCur, apply) {
     el.addEventListener('focus', () => el.select());
@@ -3933,6 +3616,8 @@
   function scaleImage(w, h) {
     const A = state.artboard;
     if (w === A.w && h === A.h) return;
+    // (a layer larger than the artboard can pass the canvas limit when the artboard is scaled)
+    if (state.layers.some(l => tooLarge(l.canvas.width * w / A.w, l.canvas.height * h / A.h))) { toast('Too large to scale'); return; }
     pushHistory();
     const sx = w / A.w, sy = h / A.h;
     for (const l of state.layers) {
@@ -3988,9 +3673,8 @@
     const r = dispRect(l), base = l.src || l.canvas;
     const set = (id, v) => { const el = $(id); if (document.activeElement !== el) el.value = v; };
     set('#lx', r.x); set('#ly', r.y); set('#lw', r.w); set('#lh', r.h);
-    const pw = Math.round((r.w / base.width) * 100), ph = Math.round((r.h / base.height) * 100);
-    $('#lscale').textContent = pw === ph ? `${pw}%` : `${pw}% × ${ph}%`;
-    $('#btnOrig').disabled = !isScaled(l) && !l.dw;
+    $('#lscale').textContent = scalePct(r.w, base.width, r.h, base.height);
+    $('#btnOrig').disabled = !isScaled(l) && !hostResizable(l) && !l.dw;
     $('#lockRatio').classList.toggle('on', state.opts.lockRatio !== false);
     $('#lockRatio').setAttribute('aria-pressed', String(state.opts.lockRatio !== false));
   }
@@ -4009,6 +3693,7 @@
         else w = Math.max(1, Math.round((h * base.width) / base.height));
       }
       if (w === w0 && h === h0) { updateLayerFields(); return; }
+      if (tooLarge(w, h)) { toast('Too large to scale'); updateLayerFields(); return; }
       pushHistory();
       resizeLayer(l, l.x, l.y, w, h);
     }
@@ -4054,43 +3739,75 @@
   const EYE_ON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg>';
   const EYE_OFF = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2l12 12M6.6 3.7A6 6 0 0 1 8 3.5c4 0 6.5 4.5 6.5 4.5a11 11 0 0 1-1.9 2.4M10.6 11.9A6 6 0 0 1 8 12.5C4 12.5 1.5 8 1.5 8a11 11 0 0 1 2.6-3"/></svg>';
   const layersEl = $('#layers');
-  function renderLayers() {
-    if (renaming) return;
-    // Keep keyboard focus on the same row (or its eye button) when the list is rebuilt
-    const fa = document.activeElement, fRow = fa && layersEl.contains(fa) ? fa.closest('.layer') : null;
-    const focusId = fRow ? fRow.dataset.id : null, focusEye = !!(fa && fa.classList && fa.classList.contains('eye'));
-    const focusByPointer = !!(fa && fa.classList && fa.classList.contains('pointer-focus'));
-    layersEl.textContent = '';
-    if (!state.layers.length) {
+  /* The Layers list keeps one row element per layer and updates it in place: a change touches only
+   * what changed (selected, hidden, the name, the preview), and rows move only when the order does.
+   * So a row under the mouse or the keyboard stays the same element between clicks and key presses. */
+  const rowsById = new Map(); // layer id → { li, name, eye, thumb, master, text } (what the row shows now)
+  function layerRow(l) {
+    let r = rowsById.get(l.id);
+    if (!r) {
       const li = document.createElement('li');
-      li.className = 'none';
-      li.textContent = 'No layers yet';
-      layersEl.appendChild(li);
-      return;
-    }
-    for (let i = state.layers.length - 1; i >= 0; i--) {
-      const l = state.layers[i], li = document.createElement('li');
-      li.className = 'layer' + (state.selected.has(l.id) ? ' selected' : '') + (l.id === state.active ? ' active' : '') + (l.visible ? '' : ' off');
       li.dataset.id = l.id;
       li.draggable = true;
       li.tabIndex = 0;
-      li.title = `${l.canvas.width} × ${l.canvas.height} at ${l.x}, ${l.y}`;
-      li.setAttribute('aria-label', l.name + (state.selected.has(l.id) ? ', selected' : '') + (l.visible ? '' : ', hidden'));
       const name = document.createElement('span');
       name.className = 'name';
-      name.textContent = l.name;
       const eye = document.createElement('button');
       eye.className = 'eye';
-      eye.title = l.visible ? 'Hide' : 'Show';
-      eye.setAttribute('aria-label', `${l.visible ? 'Hide' : 'Show'} ${l.name}`);
-      eye.innerHTML = l.visible ? EYE_ON : EYE_OFF;
-      li.append(thumbFor(l.canvas), name, eye);
-      layersEl.appendChild(li);
+      r = { li, name, eye, thumb: null, master: null, text: {} };
+      li.append(name, eye);
+      rowsById.set(l.id, r);
     }
-    if (focusId != null) {
-      const row = layersEl.querySelector(`.layer[data-id="${focusId}"]`);
-      const target = row && (focusEye ? row.querySelector('.eye') : row);
-      // (the new row keeps how the old one got focus: a clicked row stays "clicked" after a nudge)
+    const sel = state.selected.has(l.id), set = (k, v, fn) => { if (r.text[k] !== v) { r.text[k] = v; fn(v); } };
+    // (toggled one by one: the row also carries pointer-focus, which tells a clicked row from one reached with Tab)
+    r.li.classList.add('layer');
+    r.li.classList.toggle('selected', sel);
+    r.li.classList.toggle('active', l.id === state.active);
+    r.li.classList.toggle('off', !l.visible);
+    set('title', `${l.canvas.width} × ${l.canvas.height} at ${l.x}, ${l.y}`, v => { r.li.title = v; });
+    set('label', l.name + (sel ? ', selected' : '') + (l.visible ? '' : ', hidden'), v => r.li.setAttribute('aria-label', v));
+    set('name', l.name, v => { r.name.textContent = v; });
+    set('eye', l.visible ? 'Hide' : 'Show', v => { r.eye.title = v; r.eye.innerHTML = l.visible ? EYE_ON : EYE_OFF; });
+    set('eyeLabel', `${l.visible ? 'Hide' : 'Show'} ${l.name}`, v => r.eye.setAttribute('aria-label', v));
+    r.li.draggable = true; // (rename turns it off while the field is open)
+    // The preview: redrawn when its cached picture changes (new pixels, a theme change, an eraser stroke)
+    const master = thumbMaster(l.canvas);
+    if (r.master !== master) {
+      const t = thumbFor(l.canvas);
+      if (r.thumb) r.thumb.replaceWith(t); else r.li.prepend(t);
+      r.thumb = t; r.master = master;
+    }
+    return r.li;
+  }
+  function renderLayers() {
+    if (renaming) return;
+    // Keep keyboard focus on the same row (or its eye button) if the row has to move
+    const fa = document.activeElement, fRow = fa && layersEl.contains(fa) ? fa.closest('.layer') : null;
+    const focusId = fRow ? fRow.dataset.id : null, focusEye = !!(fa && fa.classList && fa.classList.contains('eye'));
+    const focusByPointer = !!(fa && fa.classList && fa.classList.contains('pointer-focus'));
+    if (!state.layers.length) {
+      rowsById.clear();
+      if (!layersEl.querySelector('.none')) {
+        layersEl.textContent = '';
+        const li = document.createElement('li');
+        li.className = 'none';
+        li.textContent = 'No layers yet';
+        layersEl.appendChild(li);
+      }
+      return;
+    }
+    const want = [];
+    for (let i = state.layers.length - 1; i >= 0; i--) want.push(layerRow(state.layers[i])); // top first
+    const live = new Set(state.layers.map(l => l.id));
+    for (const id of rowsById.keys()) if (!live.has(id)) rowsById.delete(id);
+    const now = [...layersEl.children];
+    if (now.length !== want.length || now.some((el, i) => el !== want[i])) {
+      for (const el of now) if (!want.includes(el)) el.remove();
+      want.forEach((el, i) => { if (layersEl.children[i] !== el) layersEl.insertBefore(el, layersEl.children[i] || null); });
+    }
+    if (focusId != null && !layersEl.contains(document.activeElement)) {
+      const row = rowsById.get(+focusId), target = row && (focusEye ? row.eye : row.li);
+      // (the row keeps how it got focus: a clicked row stays "clicked" after a nudge)
       if (target) { target.focus(); target.classList.toggle('pointer-focus', focusByPointer); }
     }
   }
@@ -4137,8 +3854,8 @@
     showMenu(layerMenu(), e.clientX, e.clientY);
   });
   // Rename: double-click the row, F2, or right-click → Rename. (The double-click is the click
-  // handler's second click, e.detail 2: the first click rebuilds the list, and with the row replaced
-  // between the clicks Chromium sends no dblclick at all.)
+  // handler's second click, e.detail 2. That dates from when every click rebuilt the list and
+  // Chromium then sent no dblclick; rows now stay the same element, and it still works.)
   function startRename(id) {
     const l = getLayer(id);
     const li = l && layersEl.querySelector(`.layer[data-id="${id}"]`);
@@ -4156,6 +3873,7 @@
     const done = commit => {
       if (!renaming) return;
       renaming = false;
+      const row = rowsById.get(l.id); if (row) delete row.text.name; // the name span holds the field: write the name again
       const v = input.value.trim();
       if (commit && v && v !== l.name) { pushHistory(); l.name = v; }
       changed();
@@ -4173,41 +3891,76 @@
   let dragLayerId = null;
   const clearDropMarks = () => $$('.layer', layersEl).forEach(x => x.classList.remove('drop-above', 'drop-below'));
   // Drag a row out of the window → drops the layer as a PNG file (folder, Desktop, other apps).
-  // The file is prepared on mouse-down so it's ready by the time the drag starts.
-  // Only the row last pressed is prepared, and its blob URL is released when another is: keeping one
+  // The PNG is prepared as soon as a pressed row starts to move (not on every press: a big layer takes
+  // a quarter second and tens of MB to encode, usually for a click that only selects it).
+  // Only the last row prepared is kept, and its blob URL is released when another is: keeping one
   // per canvas would hold a PNG of every version of every layer in memory until the app closes.
-  let dragOut = null; // { canvas, url, bytes }
+  let dragOut = null; // { canvas, url, bytes, done: Promise<prep | null> }
+  function prepareDragOut(l) {
+    if (dragOut && dragOut.canvas === l.canvas) return dragOut.done;
+    if (dragOut && dragOut.url) URL.revokeObjectURL(dragOut.url);
+    const prep = dragOut = { canvas: l.canvas, url: null, bytes: null, done: null };
+    prep.done = canvasToBlob(forOutput(prep.canvas), 'image/png').then(async b => {
+      if (dragOut !== prep) return null; // another row was prepared meanwhile
+      prep.url = URL.createObjectURL(b);
+      if (Platform.isNative) prep.bytes = new Uint8Array(await b.arrayBuffer());
+      return dragOut === prep ? prep : null;
+    }).catch(() => null);
+    return prep.done;
+  }
+  /** A small picture of the layer (at most 96 px) for the desktop app's drag icon, as PNG bytes. */
+  function dragIcon(canvas) {
+    const k = Math.min(1, 96 / Math.max(canvas.width, canvas.height));
+    const c = makeCanvas(Math.max(1, Math.round(canvas.width * k)), Math.max(1, Math.round(canvas.height * k)), 'srgb');
+    const g = ctx2d(c); g.imageSmoothingQuality = 'high'; g.drawImage(canvas, 0, 0, c.width, c.height);
+    const s = atob(c.toDataURL('image/png').split(',')[1]);
+    return Uint8Array.from(s, ch => ch.charCodeAt(0));
+  }
   // Desktop app: the drag is a real OS file drag, so it comes back into the window as a file drag.
   // nativeDragId marks it as our own layer: reorder in the Layers panel, ignore on the canvas.
   let nativeDragId = null;
   document.addEventListener('pointerdown', () => { nativeDragId = null; }, true);
+  let rowPress = null; // { l, x, y } while a layer row is pressed
+  let dragSelected = false; // a drag selected its row: the full update (changed) waits for the drag's end
   layersEl.addEventListener('pointerdown', e => {
     const li = e.target.closest('.layer'), l = li && getLayer(+li.dataset.id);
-    if (!l || (dragOut && dragOut.canvas === l.canvas)) return;
-    if (dragOut && dragOut.url) URL.revokeObjectURL(dragOut.url);
-    const prep = dragOut = { canvas: l.canvas, url: null, bytes: null };
-    canvasToBlob(forOutput(prep.canvas), 'image/png').then(b => {
-      if (dragOut !== prep) return; // another row was pressed meanwhile
-      prep.url = URL.createObjectURL(b);
-      if (Platform.isNative) b.arrayBuffer().then(buf => { if (dragOut === prep) prep.bytes = new Uint8Array(buf); });
-    }, () => {});
+    rowPress = l && e.button === 0 ? { l, x: e.clientX, y: e.clientY } : null;
   });
+  layersEl.addEventListener('pointermove', e => {
+    if (!rowPress || !(e.buttons & 1) || !can('dragOut')) return;
+    if (Math.abs(e.clientX - rowPress.x) + Math.abs(e.clientY - rowPress.y) < 2) return;
+    prepareDragOut(rowPress.l);
+    rowPress = null;
+  });
+  for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => { rowPress = null; }, true);
   layersEl.addEventListener('dragstart', e => {
     const li = e.target.closest('.layer');
     if (!li) return;
     dragLayerId = +li.dataset.id;
     const l = getLayer(dragLayerId);
+    // Dragging a row that isn't selected selects it, as in Figma (selection otherwise comes on click,
+    // which a drag never sends). Only the rows' marks change now; the full update (changed()) waits for
+    // the drag's end. (Rows are kept in place, so it would no longer replace the dragged row, but the
+    // rest of the window needs nothing mid-drag.)
+    if (l && !state.selected.has(l.id)) {
+      selectOnly(l.id);
+      for (const r of $$('.layer', layersEl)) { const on = +r.dataset.id === l.id; r.classList.toggle('selected', on); r.classList.toggle('active', on); }
+      dragSelected = true;
+    }
     e.dataTransfer.effectAllowed = 'copyMove';
     // (Firefox starts a drag only with some data: with drag-out off, reordering still needs this)
     if (!can('dragOut')) e.dataTransfer.setData('application/x-cutout-layer', String(dragLayerId));
     if (l && can('dragOut')) {
       const name = (l.name || 'layer').replace(/[\\/:*?"<>|]/g, '-');
       const ready = dragOut && dragOut.canvas === l.canvas ? dragOut : null;
-      const bytes = Platform.isNative && ready && ready.bytes;
-      if (bytes) {
+      if (Platform.isNative && ready && ready.bytes) {
+        // A real file drag, when the PNG is ready (usually: it's made as the row starts to move).
+        // Not ready (a big layer dragged at once): the in-window drag below goes ahead, as before, so
+        // a quick drag still reorders; waiting for the PNG could end with no drag at all.
         e.preventDefault();
         nativeDragId = dragLayerId;
-        Platform.startDragOut(`${name}.png`, bytes);
+        Platform.startDragOut(`${name}.png`, ready.bytes, dragIcon(l.canvas));
+        if (dragSelected) { dragSelected = false; changed(); } // (the system drag doesn't need the row)
         return;
       }
       // A self-contained data URL (made once per drag): for apps like Figma that take images dragged
@@ -4247,7 +4000,7 @@
     }
     dragLayerId = nativeDragId = null;
   });
-  layersEl.addEventListener('dragend', () => { dragLayerId = null; clearDropMarks(); });
+  layersEl.addEventListener('dragend', () => { dragLayerId = null; clearDropMarks(); if (dragSelected) { dragSelected = false; changed(); } });
 
   /* ======================================================================
    * Boot
@@ -4323,5 +4076,22 @@
   }
 
   // Handy for debugging from the console.
-  window.Cutout = { state, view, render, exportDocument, artboardBlob, sampleColor, forOutput, setOutSpace, useSpace, viewSpace: () => spaceOf(vg.canvas), applyTheme, openImageDocument, openLayersDocument, toast, autoScrolling: () => !!auto, fitted: () => !!viewFit, undo, redo, addImageLayer, makeCanvas, ctx2d, changed, setTool, historyBytes, compactHistory, isDirty: () => dirty };
+  /* ---------- last resort: an error nothing else caught (a bug). Any drag in progress is taken back
+   * as Esc does (a half-done drag could leave the document in between), and one message says so,
+   * at most every few seconds (a failing mouse move fires again and again). Nothing is reported or
+   * sent anywhere; the browser's console still shows the error. */
+  let lastFailure = 0;
+  function onUncaught(e) {
+    // Chromium's harmless ResizeObserver notice arrives as an error event too
+    const msg = String((e && (e.message || (e.reason && e.reason.message))) || '');
+    if (/ResizeObserver loop/.test(msg)) return;
+    try { cancelDrag(); } catch (_) { drag = null; dragStep = null; }
+    const now = Date.now();
+    if (now - lastFailure > 3000) toast('Something went wrong');
+    lastFailure = now;
+  }
+  window.addEventListener('error', onUncaught);
+  window.addEventListener('unhandledrejection', onUncaught);
+
+  window.Cutout = { state, view, render, exportDocument, artboardBlob, sampleColor, forOutput, setOutSpace, useSpace, viewSpace: () => spaceOf(vg.canvas), applyTheme, openImageDocument, openLayersDocument, toast, autoScrolling: () => !!auto, fitted: () => !!viewFit, undo, redo, addImageLayer, makeCanvas, ctx2d, changed, setTool, historyBytes, compactHistory, isDirty: () => dirty, undoDepth: () => undoStack.length, shrinkToContent, dragOutPrepared: () => (dragOut ? dragOut.canvas : null), commands: CMDS };
 })();
