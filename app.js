@@ -191,11 +191,12 @@
     active: null,        // the layer pixel tools act on
     sel: null,           // pixel selection
     tool: 'pointer',
-    opts: { theme: 'system', eraserSize: 20, selMode: 'replace', mqStyle: 'normal', mqW: 1200, mqH: 630, lockRatio: true, abLockCanvas: false, wandTol: 32, wandContig: true, defringe: 2, fillTol: 32, fillContig: true, fillWith: 'color', bucketFill: 'color', color: '#ff3b30', jpegQ: 90, outSpace: 'srgb' },
+    opts: { theme: 'system', eraserSize: 20, selMode: 'replace', mqStyle: 'normal', mqW: 1200, mqH: 630, lockRatio: true, abLockCanvas: false, wandTol: 32, wandContig: true, defringe: 2, fillTol: 32, fillContig: true, fillWith: 'color', bucketFill: 'color', color: '#ff3b30', outSpace: 'srgb' },
   };
   try { Object.assign(state.opts, Host ? Host.prefs || {} : JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch (_) { /* ignore */ }
   delete state.opts.pasteHalf; // retired setting (an early name for the half-size paste option)
   delete state.opts.svgScale;  // retired: SVG now always renders at 1×
+  delete state.opts.jpegQ;     // retired: JPEG is always saved at 90 (Save has no dialog of its own)
   // Fill with: 'color' or 'smart' (the selection's Fill, and the Paint bucket's own setting)
   for (const k of ['fillWith', 'bucketFill']) if (state.opts[k] !== 'smart') state.opts[k] = 'color';
   delete state.opts.halfPaste; // retired "Paste images at: Half size": Figma copies now paste at 1× directly
@@ -376,7 +377,7 @@
     };
   }
   function restore(s) {
-    // When the step changes the artboard's size (New, Trim, Canvas size, a first paste), the view
+    // When the step changes the artboard's size (New, Trim, a first paste), the view
     // goes back with it; otherwise the artboard would sit wherever the later view left it. Other
     // steps leave the view alone (you may have zoomed in since).
     const resized = s.artboard.w !== state.artboard.w || s.artboard.h !== state.artboard.h;
@@ -1463,92 +1464,24 @@
   /* ======================================================================
    * Dialogs
    * ==================================================================== */
-  const anchor = { x: 0.5, y: 0.5 };
-  function openCanvasDialog() {
-    const dlg = $('#dlgCanvas'), A = state.artboard;
-    $('#cw').value = A.w;
-    $('#ch').value = A.h;
-    $('#cbgTransparent').checked = !A.bg;
-    $('#cbg').value = A.bg || '#ffffff';
-    $('#cbg').disabled = !A.bg;
-    anchor.x = 0.5; anchor.y = 0.5;
-    renderAnchor();
-    dlg.returnValue = '';
-    dlg.showModal();
-    $('#cw').select();
-  }
-  function renderAnchor() {
-    const box = $('#anchor');
-    box.innerHTML = '';
-    for (const ay of [0, 0.5, 1]) {
-      for (const ax of [0, 0.5, 1]) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = ax === anchor.x && ay === anchor.y ? 'on' : '';
-        b.setAttribute('aria-label', `${['Top', 'Middle', 'Bottom'][ay * 2]} ${['left', 'center', 'right'][ax * 2]}`.replace('Middle center', 'Center'));
-        b.setAttribute('aria-pressed', String(ax === anchor.x && ay === anchor.y));
-        b.onclick = () => { anchor.x = ax; anchor.y = ay; renderAnchor(); };
-        box.appendChild(b);
-      }
-    }
-  }
-  $('#cbgTransparent').addEventListener('change', e => { $('#cbg').disabled = e.target.checked; });
-  // On Apply's submit (at the click, like the other dialogs), not the close event: Chromium fires that with
-  // the next frame, which a window covered by others never draws.
-  $('#dlgCanvas form').addEventListener('submit', e => {
-    if (!e.submitter || e.submitter.value !== 'ok') return;
-    const A = state.artboard;
-    const w = clamp(parseInt($('#cw').value, 10) || A.w, 1, 16000);
-    const h = clamp(parseInt($('#ch').value, 10) || A.h, 1, 16000);
-    const bg = $('#cbgTransparent').checked ? null : $('#cbg').value;
-    const x = Math.round((A.w - w) * anchor.x), y = Math.round((A.h - h) * anchor.y);
-    if (w === A.w && h === A.h && bg === A.bg) return;
-    if (w === A.w && h === A.h) pushHistory(); // only the background changed: the view stays as it is
-    else setArtboardRect({ x, y, w, h });
-    state.artboard.bg = bg;
-    changed();
-  });
-
-  function openSaveDialog() {
-    if (!state.layers.length && !state.artboard.bg) { toast('Nothing to save yet'); return; }
-    const dlg = $('#dlgExport');
-    $('#fname').value = saveTarget ? saveTarget.name.replace(/\.(png|jpe?g)$/i, '') : docName;
-    const fmt = saveTarget && saveTarget.mime === 'image/jpeg' ? 'jpeg' : 'png';
-    $(`input[name="fmt"][value="${fmt}"]`).checked = true;
-    $('#jq').value = state.opts.jpegQ;
-    $('#jqv').textContent = state.opts.jpegQ;
-    updateExportDialog();
-    dlg.returnValue = '';
-    dlg.showModal();
-  }
-  function exportFormat() { return $('input[name="fmt"]:checked').value; }
-  function updateExportDialog() {
-    const fmt = exportFormat(), A = state.artboard;
-    $('#qualityRow').style.display = fmt === 'jpeg' ? '' : 'none';
-    $('#exportNote').textContent = `Artboard, ${A.w} × ${A.h}.` +
-      (fmt === 'jpeg' ? ` Transparent areas become ${A.bg ? 'the background color' : 'white'}.` : '');
-  }
-  $$('input[name="fmt"]').forEach(r => r.addEventListener('change', updateExportDialog));
-  $('#jq').addEventListener('input', e => { $('#jqv').textContent = e.target.value; });
-  // Runs on the Save button's submit (inside the click), so the system save dialog may open.
-  $('#dlgExport form').addEventListener('submit', e => {
-    if (!e.submitter || e.submitter.value !== 'ok') return;
-    const fmt = exportFormat(), q = parseInt($('#jq').value, 10);
-    state.opts.jpegQ = q;
-    savePrefs();
-    const name = ($('#fname').value || docName).trim().replace(/[\\/:*?"<>|]/g, '-').replace(/\.(png|jpe?g)$/i, '');
+  /** Asks for the name, place and format in the system's Save dialog (Save as type on Windows, Format on
+   *  a Mac; the save picker in Chrome and Edge); the format follows the file name it returns. Browsers
+   *  without a save picker (Firefox, Safari) download a PNG. */
+  function saveArtboardAs(suggestedName) {
     let at = -1; // (the change count when the picture was taken, after the location was chosen)
-    Platform.saveAs(mime => { at = edits; return artboardBlob(mime); }, `${name}.${fmt === 'png' ? 'png' : 'jpg'}`).then(res => {
+    return Platform.saveAs(mime => { at = edits; return artboardBlob(mime); }, suggestedName).then(res => {
       if (!res) return;
       saveTarget = res; // Ctrl+S now re-saves here
       if (edits === at) dirty = false; // (an edit made while writing still counts as unsaved)
       toast(`Saved ${res.name}`);
     }, () => toast('Save failed'));
-  });
+  }
 
   /* ---------- Save (Ctrl+S) / Save as (Ctrl+Shift+S) */
   let docName = 'cutout';
   let saveTarget = null; // { handle, name, mime } after the first save
+  // JPEG is saved at 90 and Cutout never asks (Paint, which never asks either, uses about 94).
+  const JPEG_QUALITY = 90;
   function canvasBlob(canvas, mime, bg) {
     if (mime === 'image/jpeg' || bg) {
       const c = makeCanvas(canvas.width, canvas.height), g = ctx2d(c);
@@ -1557,7 +1490,7 @@
       g.drawImage(canvas, 0, 0);
       canvas = c;
     }
-    return canvasToBlob(forOutput(canvas), mime, mime === 'image/jpeg' ? state.opts.jpegQ / 100 : undefined);
+    return canvasToBlob(forOutput(canvas), mime, mime === 'image/jpeg' ? JPEG_QUALITY / 100 : undefined);
   }
   function artboardBlob(mime) {
     const A = state.artboard;
@@ -1575,7 +1508,10 @@
         toast(`Saved ${saveTarget.name}`);
         return;
       }
-      openSaveDialog(); // first save, or Save As: choose format + quality, then location
+      // First save, or Save as: straight to the system's Save dialog (Cutout has no dialog of its own)
+      const ext = saveTarget && saveTarget.mime === 'image/jpeg' ? 'jpg' : 'png';
+      const name = saveTarget ? saveTarget.name.replace(/\.(png|jpe?g)$/i, '') : docName;
+      await saveArtboardAs(`${name}.${ext}`);
     } catch (_) {
       toast('Save failed');
     }
@@ -1692,7 +1628,7 @@
   function readColors() {
     const cs = getComputedStyle(document.documentElement);
     const v = n => cs.getPropertyValue(n).trim();
-    colors = { stage: v('--stage'), dim: v('--stage-dim'), edge: v('--artboard-edge'), accent: v('--accent-line'), fill: v('--accent'), grid: v('--grid'), ca: v('--checker-a'), cb: v('--checker-b'), muted: v('--muted') };
+    colors = { stage: v('--stage'), edge: v('--artboard-edge'), accent: v('--accent-line'), fill: v('--accent'), grid: v('--grid'), ca: v('--checker-a'), cb: v('--checker-b'), muted: v('--muted') };
     const sz = Math.round(8 * dpr), p = makeCanvas(sz * 2, sz * 2), g = p.getContext('2d');
     g.fillStyle = colors.ca; g.fillRect(0, 0, sz * 2, sz * 2);
     g.fillStyle = colors.cb; g.fillRect(sz, 0, sz, sz); g.fillRect(0, sz, sz, sz);
@@ -1739,20 +1675,41 @@
     if (pw === ph || alike) return `${Math.round((w0 >= h0 ? w / w0 : h / h0) * 100)}%`;
     return `${pw}% × ${ph}%`;
   }
-  /** The one selected, visible layer that shows scale handles (pointer tool only). */
-  function scalableLayer() {
-    if (state.tool !== 'pointer' || state.selected.size !== 1) return null;
-    const l = getLayer([...state.selected][0]);
-    return l && l.visible ? l : null;
+  /** The layers that scale together with the handles: the selected, visible ones (pointer tool only).
+   *  One layer, or several in one box around them all, as in Figma. */
+  function scaleLayers() {
+    if (state.tool !== 'pointer' || !state.selected.size) return [];
+    return state.layers.filter(l => state.selected.has(l.id) && l.visible);
   }
-  function layerScreenRect(l) {
-    const s = view.s, ox = Math.round(view.ox), oy = Math.round(view.oy), r = dispRect(l);
+  /** Everything that scales with the box: the selected layers, hidden ones too (they keep their place in
+   *  the box; select all, scale, Fit leaves nothing behind). The box itself is around the visible ones. */
+  function scaleItems() {
+    return scaleLayers().length ? state.layers.filter(l => state.selected.has(l.id)) : [];
+  }
+  /** Where rect r goes when the box `from` becomes `to`. Left and right edges (top and bottom) are mapped
+   *  separately, so layers that touched still touch. */
+  function mapIntoBox(r, from, to) {
+    const fx = to.w / from.w, fy = to.h / from.h;
+    const x = Math.round(to.x + (r.x - from.x) * fx), y = Math.round(to.y + (r.y - from.y) * fy);
+    return { x, y, w: Math.max(1, Math.round(to.x + (r.x + r.w - from.x) * fx) - x), h: Math.max(1, Math.round(to.y + (r.y + r.h - from.y) * fy) - y) };
+  }
+  /** The box around layers (document pixels, as shown: a layer being scaled at its live size). */
+  function unionRect(ls) {
+    return ls.map(dispRect).reduce((u, d) => {
+      const x = Math.min(u.x, d.x), y = Math.min(u.y, d.y);
+      return { x, y, w: Math.max(u.x + u.w, d.x + d.w) - x, h: Math.max(u.y + u.h, d.y + d.h) - y };
+    });
+  }
+  function screenRectOf(r) {
+    const s = view.s, ox = Math.round(view.ox), oy = Math.round(view.oy);
     const x = Math.round(ox + r.x * s), y = Math.round(oy + r.y * s);
     return { x, y, w: Math.round(ox + (r.x + r.w) * s) - x, h: Math.round(oy + (r.y + r.h) * s) - y };
   }
-  /** Which layer handle is under the screen point — corners win over sides. */
-  function layerHandleAt(p, l) {
-    const r = layerScreenRect(l), tol = 6 * dpr;
+  /** Which scale handle of the selected layers is under the screen point — corners win over sides. */
+  function layerHandleAt(p) {
+    const ls = scaleLayers();
+    if (!ls.length) return null;
+    const r = screenRectOf(unionRect(ls)), tol = 6 * dpr;
     const names = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'], pts = handlePoints(r.x, r.y, r.w, r.h);
     const order = [0, 2, 4, 6, 1, 3, 5, 7];
     for (const i of order) {
@@ -1807,8 +1764,7 @@
     function drawPicture() {
       g.setTransform(1, 0, 0, 1, 0, 0);
       g.setLineDash([]);
-      g.fillStyle = colors.stage;
-      g.fillRect(0, 0, W, H);
+      g.clearRect(0, 0, W, H);
 
       if (A.bg) g.fillStyle = A.bg;
       else { checker.setTransform(new DOMMatrix().translate(ax, ay)); g.fillStyle = checker; }
@@ -1845,14 +1801,23 @@
           }
         }
       }
+
+      // Outside the artboard, what hangs off shows at 20% (clearly "off canvas"): erase 80% of it there, then
+      // paint the stage color behind everything. The same pixels as washing the outside with 80% stage color,
+      // as this did before, but a see-through stage (Windows and Mac materials) stays clean, not washed.
+      g.save();
+      g.globalCompositeOperation = 'destination-out';
+      g.globalAlpha = 0.8;
+      g.fillStyle = '#000';
+      g.beginPath(); g.rect(0, 0, W, H); g.rect(ax, ay, aw, ah); g.fill('evenodd');
+      g.globalCompositeOperation = 'destination-over';
+      g.globalAlpha = 1;
+      g.fillStyle = colors.stage;
+      g.fillRect(0, 0, W, H);
+      g.restore();
     }
-    // Dim everything outside the artboard (still visible, clearly "off canvas").
+    // The artboard's edge. (Layers outside it are already drawn faint: drawPicture.)
     function drawOffCanvas() {
-      g.fillStyle = colors.dim;
-      g.beginPath();
-      g.rect(0, 0, W, H);
-      g.rect(ax, ay, aw, ah);
-      g.fill('evenodd');
       g.strokeStyle = colors.edge;
       g.lineWidth = 1;
       g.strokeRect(ax - 0.5, ay - 0.5, aw + 1, ah + 1);
@@ -1943,13 +1908,15 @@
         }
       }
     }
-    // Scale handles on a single selected layer (its size while scaling: drawDragBadge).
+    // Scale handles on the selected layers: one layer's own, or a box around several (its size while
+    // scaling: drawDragBadge).
     function drawScaleHandles() {
-      const sl = scalableLayer();
-      if (sl && (!drag || drag.kind === 'scale')) {
-        const r = layerScreenRect(sl), hs = Math.round(7 * dpr);
+      const ls = scaleLayers();
+      if (ls.length && (!drag || drag.kind === 'scale')) {
+        const r = screenRectOf(unionRect(ls)), hs = Math.round(7 * dpr);
         g.strokeStyle = colors.accent;
         g.lineWidth = lw;
+        if (ls.length > 1) g.strokeRect(r.x - lw / 2, r.y - lw / 2, r.w + lw, r.h + lw); // the box itself
         for (const [hx, hy] of handlePoints(r.x, r.y, r.w, r.h)) {
           g.fillStyle = '#fff';
           g.fillRect(Math.round(hx - hs / 2), Math.round(hy - hs / 2), hs, hs);
@@ -1969,16 +1936,14 @@
       } else if (drag.kind === 'move' && drag.moved) {
         const ls = drag.orig.map(o => getLayer(o.id)).filter(Boolean);
         if (ls.length) {
-          const b = ls.map(dispRect).reduce((u, d) => {
-            const x = Math.min(u.x, d.x), y = Math.min(u.y, d.y);
-            return { x, y, w: Math.max(u.x + u.w, d.x + d.w) - x, h: Math.max(u.y + u.h, d.y + d.h) - y };
-          });
+          const b = unionRect(ls);
           text = `${b.x}, ${b.y}`; r = b;
         }
       } else if (drag.kind === 'scale' && drag.moved) {
-        const sl = scalableLayer();
-        if (sl) {
-          const d = dispRect(sl), base = sl.src || sl.canvas;
+        const ls = drag.items.map(o => getLayer(o.id)).filter(l => l && l.visible); // (the box is around the visible ones)
+        if (ls.length) {
+          // One layer: its size against its original pixels. Several: the box against the box at the start.
+          const d = unionRect(ls), base = ls.length === 1 ? (ls[0].src || ls[0].canvas) : { width: drag.orig.w, height: drag.orig.h };
           text = `${d.w} × ${d.h}  ·  ${scalePct(d.w, base.width, d.h, base.height)}`; r = d;
         }
       }
@@ -2212,6 +2177,7 @@
     if (menuEl.hidden) return false;
     const hadFocus = menuEl.contains(document.activeElement);
     menuEl.hidden = true;
+    document.documentElement.classList.remove('menu-open');
     if (menuOpener) menuOpener.setAttribute('aria-expanded', 'false');
     menuOpener = null;
     // From the keyboard, focus goes back to where it was (a menu item that just vanished would drop it)
@@ -2224,6 +2190,9 @@
   function showMenu(items, cx, cy, opts = {}) {
     menuEl.textContent = '';
     menuEl.setAttribute('role', 'menu');
+    // (Mac: while a menu is open, the top bar's empty parts stop moving the window, so a click there reaches
+    // the page and closes the menu; a window-dragging area swallows clicks. styles.css .menu-open)
+    document.documentElement.classList.add('menu-open');
     menuReturn = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
     menuOpener = opts.opener || null;
     if (menuOpener) menuOpener.setAttribute('aria-expanded', 'true');
@@ -2235,7 +2204,7 @@
       b.className = 'menu-item';
       b.disabled = !!it.disabled;
       b.tabIndex = -1;
-      b.setAttribute('role', it.checked !== undefined ? 'menuitemradio' : 'menuitem');
+      b.setAttribute('role', it.checked === undefined ? 'menuitem' : it.checkbox ? 'menuitemcheckbox' : 'menuitemradio');
       if (it.checked !== undefined) b.setAttribute('aria-checked', String(!!it.checked));
       b.innerHTML = `<span></span><kbd class="menu-key"></kbd>`;
       b.firstChild.textContent = it.label;
@@ -2247,10 +2216,12 @@
       b.addEventListener('click', () => { closeMenu(); it.run(); });
       menuEl.appendChild(b);
     }
+    // (a menu from a button opens below it and scrolls if it runs out of room there)
+    menuEl.style.maxHeight = menuOpener ? `${Math.max(120, innerHeight - cy - 6)}px` : '';
     menuEl.hidden = false;
     const r = menuEl.getBoundingClientRect();
     menuEl.style.left = `${Math.min(cx, innerWidth - r.width - 6)}px`;
-    menuEl.style.top = `${Math.min(cy, innerHeight - r.height - 6)}px`;
+    menuEl.style.top = `${Math.max(6, Math.min(cy, innerHeight - r.height - 6))}px`;
     if (opts.keyboard) { const first = menuItems()[0]; if (first) first.focus(); }
   }
   // Arrow keys move through the menu, Enter or Space picks, Esc or Tab closes (as in any native menu).
@@ -2268,14 +2239,14 @@
   });
   document.addEventListener('pointerdown', e => {
     // (menu buttons like More and the Cutout menu toggle the menu themselves)
-    if (!menuEl.hidden && !menuEl.contains(e.target) && !e.target.closest('#selMore, #appMenu')) closeMenu();
+    if (!menuEl.hidden && !menuEl.contains(e.target) && !e.target.closest('#selMore, #appMenu, #barMore')) closeMenu();
   }, true);
   window.addEventListener('blur', closeMenu);
   window.addEventListener('resize', closeMenu);
 
   /* The right-click menus: lists of commands from the table (CMDS, further down), which holds each
    * one's label, shortcut and what it runs. '-' is a divider. */
-  const artboardMenu = () => menuOf(['copyArtboard', 'paste', '-', 'save', 'saveAs', '-', 'canvasSize', 'imageSize', 'trim', 'fit']);
+  const artboardMenu = () => menuOf(['copyArtboard', 'paste', '-', 'save', 'saveAs', '-', 'trim', 'fit']);
   const layerMenu = () => menuOf([
     'copy', 'cut', 'duplicate', 'rename', 'deleteLayers', '-',
     'originalSize', 'flatten', '-',
@@ -2288,7 +2259,7 @@
   /** The less-used selection commands: the end of the right-click menu, and the More menu (one group there). */
   const SEL_MORE = ['invert', 'shrinkToContent', 'straighten', 'clearCorners'], SEL_OUT = ['saveSelectionAs', 'cropToSel'];
   const selectionMenu = () => menuOf(['copy', 'cut', 'copyToLayer', 'cutToLayer', '-', 'selDelete', 'fillColor', 'smartFill', ...SEL_MORE, '-', ...SEL_OUT, '-', 'deselect']);
-  const emptyMenu = () => menuOf(['paste', 'open', '-', 'zoomFit', 'canvasSize']);
+  const emptyMenu = () => menuOf(['paste', 'open', '-', 'zoomFit']);
 
   /* ---------- theme: System (follows Windows) / Light / Dark */
   const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -2302,6 +2273,13 @@
     if (meta) meta.content = getComputedStyle(document.documentElement).getPropertyValue('--panel').trim();
     readColors(); // canvas colors (stage, checkerboard) come from the CSS variables
     changed();
+  }
+  // The window's material (Windows 11: Mica Alt; Mac: Under Window) or none, kept by main.js: Translucent or Solid
+  const showsMaterial = !!(Native && Native.setMaterial && document.documentElement.dataset.material);
+  function setMaterial(m) {
+    document.documentElement.dataset.material = m;
+    Native.setMaterial(m);
+    applyTheme(); // canvas colors come from the CSS variables
   }
   function setTheme(t) {
     state.opts.theme = t;
@@ -2320,6 +2298,10 @@
         { label: 'System', checked: t === 'system', run: () => setTheme('system') },
         { label: 'Light', checked: t === 'light', run: () => setTheme('light') },
         { label: 'Dark', checked: t === 'dark', run: () => setTheme('dark') }] : []),
+      ...(showsMaterial ? ['-', { heading: 'Appearance' },
+        ...(IS_MAC ? [['under-window', 'Translucent'], ['flat', 'Solid']]
+          : [['mica', 'Translucent'], ['flat', 'Solid']]).map(([m, label]) =>
+          ({ label, checked: document.documentElement.dataset.material === m, run: () => setMaterial(m) }))] : []),
       ...(showsOutSpace ? [...(can('theme') ? ['-'] : []), { heading: 'Color profile' },
         { label: 'sRGB', checked: state.opts.outSpace === 'srgb', run: () => setOutSpace('srgb') },
         { label: 'Display P3', checked: state.opts.outSpace === 'display-p3', run: () => setOutSpace('display-p3') }] : []),
@@ -2427,11 +2409,123 @@
     else if (dist && !dist.disabled) distributeLayers(dist.dataset.distribute);
   });
 
-  // "More" in the selection actions: the less-used selection commands.
+  /* ---------- options bar overflow: what doesn't fit goes into More
+   * Controls marked data-fold (index.html) fold into a More menu when the bar is too narrow, the last ones
+   * first (as a toolbar's overflow menu does). The menu is the pixel selection's More when it shows, else
+   * #barMore at the end of the bar. Buttons become their commands, a select its choices, a checkbox a
+   * checkable item, a color swatch "… color…" (opens its picker). */
+  const barEl = $('.optionsbar');
+  let foldShown = new Map(); // folded-or-foldable control → its controls that were showing before folding
+  const foldControls = u => (u.matches('button, select') ? [u] : [...u.querySelectorAll('button, select, input[type="checkbox"], input[type="color"]')]);
+  const rendered = el => el.getClientRects().length > 0 || (el.type === 'color' && el.closest('label').getClientRects().length > 0);
+  function moreHost() {
+    if (rendered($('#selMore'))) return $('#selMore');
+    return $('#overflow').classList.contains('show') && !$('#overflow').classList.contains('folded') ? $('#barMore') : null;
+  }
+  /** Hides dividers left with nothing on one side, and a context with nothing left in it. */
+  function tidyFolds() {
+    for (const opt of barEl.querySelectorAll('.opt.show')) {
+      opt.classList.remove('folded');
+      let content = false, sep = null;
+      for (const c of opt.children) {
+        if (c.classList.contains('vsep')) { c.classList.remove('folded'); if (!content || sep) c.classList.add('folded'); else sep = c; continue; }
+        if (c.classList.contains('picking')) continue; // (out of the bar while its color picker is open)
+        if (c.getBoundingClientRect().width > 0) { content = true; sep = null; } else if (c.querySelector('[data-fold]')) c.classList.add('folded'); // (a group whose controls all folded)
+      }
+      if (sep) sep.classList.add('folded');
+      opt.classList.toggle('folded', !content);
+    }
+  }
+  function fitOptionsBar() {
+    const a = document.activeElement, before = [...barEl.querySelectorAll('[data-fold].folded')];
+    barEl.querySelectorAll('.folded').forEach(e => e.classList.remove('folded'));
+    $('#overflow').classList.remove('show');
+    foldShown = new Map();
+    const over = () => barEl.scrollWidth > barEl.clientWidth + 0.5;
+    if (over()) {
+      const units = [...barEl.querySelectorAll('.opt.show [data-fold]')].filter(u => u.getClientRects().length && (u.dataset.fold !== 'if-disabled' || u.classList.contains('disabled')));
+      for (const u of units) foldShown.set(u, foldControls(u).filter(rendered));
+      if (!rendered($('#selMore'))) $('#overflow').classList.add('show');
+      for (let i = units.length - 1; i >= 0 && over(); i--) { units[i].classList.add('folded'); tidyFolds(); }
+      if (!foldedItems().length) $('#overflow').classList.remove('show'); // (only things with no menu item folded)
+    }
+    barEl.classList.toggle('overflowing', over()); // (still too wide: More then covers what scrolls under it)
+    // An open More menu lists what was folded when it opened: close it when that changes.
+    const after = [...barEl.querySelectorAll('[data-fold].folded')];
+    if (!menuEl.hidden && menuOpener && menuOpener.matches('#barMore, #selMore') && (after.length !== before.length || after.some((u, i) => u !== before[i]))) closeMenu();
+    // Keyboard focus: a control that folds away hands it to More; More that goes hands it back to the
+    // first control that comes back. (Measuring unfolds everything for a moment, which can drop it.)
+    if (!a || a === document.body || !barEl.contains(a)) return;
+    let to = /** @type {HTMLElement | null} */ (a);
+    if (!rendered(a)) {
+      const host = moreHost();
+      to = host && host !== a ? host : before.map(u => foldControls(u).find(e => !e.disabled && rendered(e))).find(Boolean) || null;
+    }
+    if (to && document.activeElement !== to) to.focus();
+  }
+  new ResizeObserver(() => fitOptionsBar()).observe(barEl);
+  /** Opens a folded swatch's color picker under More. The picker opens at its input, and a folded one
+   *  has no place (it opened at the window's top left), so its group is put back, out of the flow and
+   *  unseen, with the swatch where More is, until the picker closes. */
+  function pickFolded(el) {
+    const unit = [...foldShown.keys()].find(u => u.contains(el)), host = moreHost();
+    if (unit && host) {
+      unit.classList.add('picking');
+      const ur = unit.getBoundingClientRect(), sr = el.closest('label').getBoundingClientRect(), hr = host.getBoundingClientRect();
+      unit.style.left = `${hr.left - (sr.left - ur.left)}px`;
+      unit.style.top = `${hr.top - (sr.top - ur.top)}px`;
+      const done = () => { unit.classList.remove('picking'); unit.style.left = unit.style.top = ''; document.removeEventListener('pointerdown', done, true); };
+      el.addEventListener('change', done, { once: true });
+      document.addEventListener('pointerdown', done, true);
+    }
+    try { el.showPicker(); } catch (_) { el.click(); }
+  }
+  /** Menu items for what is folded, in bar order, a divider where the bar had one. */
+  function foldedItems() {
+    const out = [];
+    let last = null;
+    for (const [u, els] of foldShown) {
+      if (!u.classList.contains('folded')) continue;
+      const opt = u.closest('.opt'), sec = opt.id + (opt.dataset.for || '') + [...opt.querySelectorAll('.vsep')].filter(v => v.compareDocumentPosition(u) & Node.DOCUMENT_POSITION_FOLLOWING).length;
+      const items = [];
+      let seg = null;
+      for (const el of els) {
+        if (el.closest('.seg')) { // toggle buttons: a heading, then one checkable item each
+          const g = el.closest('.seg');
+          if (g !== seg) { seg = g; items.push({ heading: g.getAttribute('aria-label') }); }
+          items.push({ label: el.title.replace(/\s*\(.*\)$/, ''), checked: el.getAttribute('aria-pressed') === 'true', disabled: el.disabled, run: () => el.click() });
+        } else if (el.tagName === 'SELECT') {
+          items.push({ heading: el.getAttribute('aria-label') });
+          for (const o of el.options) items.push({ label: o.text, checked: o.value === el.value, disabled: el.disabled || o.disabled, run: () => { el.value = o.value; el.dispatchEvent(new Event('change', { bubbles: true })); } });
+        } else if (el.type === 'checkbox') {
+          items.push({ label: el.closest('label').textContent.trim(), checked: el.checked, checkbox: true, disabled: el.disabled, run: () => el.click() });
+        } else if (el.type === 'color') {
+          items.push({ label: `${el.getAttribute('aria-label')}…`, run: () => pickFolded(el) });
+        } else {
+          const id = el.dataset.cmd || (el.dataset.align ? `align-${el.dataset.align}` : el.dataset.distribute ? `distribute-${el.dataset.distribute}` : '');
+          const it = id && Object.hasOwn(CMDS, id) ? menuOf([id])[0] : null;
+          if (it) items.push({ ...it, disabled: it.disabled || el.disabled });
+        }
+      }
+      if (!items.length) continue;
+      if (out.length && sec !== last) out.push('-');
+      last = sec;
+      out.push(...items);
+    }
+    return out;
+  }
+  $('#barMore').addEventListener('click', e => {
+    if (closeMenu()) return; // second click closes it
+    const r = e.currentTarget.getBoundingClientRect();
+    showMenu(foldedItems(), r.left, r.bottom + 4, { opener: e.currentTarget, keyboard: e.detail === 0 });
+  });
+
+  // "More" in the selection actions: the less-used selection commands (after anything folded into it).
   $('#selMore').addEventListener('click', e => {
     if (closeMenu()) return; // second click closes it
     const r = e.currentTarget.getBoundingClientRect(), kb = { opener: e.currentTarget, keyboard: e.detail === 0 };
-    showMenu(menuOf([...SEL_MORE, ...SEL_OUT, '-', 'deselect']), r.left, r.bottom + 4, kb);
+    const folded = foldedItems();
+    showMenu([...folded, ...(folded.length ? ['-'] : []), ...menuOf([...SEL_MORE, ...SEL_OUT, '-', 'deselect'])], r.left, r.bottom + 4, kb);
   });
   /** The canvas's right-click menu without a pointer (Menu key, Shift+F10, Control+Return): the menu
    *  for the pixel selection, else the selected layer, else the artboard, in the middle of the canvas. */
@@ -2489,9 +2583,11 @@
           drag = { kind: 'gapDrag', sp: p, axis: gh.run.axis, g0: gh.run.gaps[gh.i], moved: false };
           return;
         }
-        const sl = scalableLayer(), lh = sl ? layerHandleAt(p, sl) : null;
+        const lh = layerHandleAt(p);
         if (lh) {
-          drag = { kind: 'scale', id: sl.id, handle: lh, sp: p, moved: false, orig: { x: sl.x, y: sl.y, w: sl.canvas.width, h: sl.canvas.height }, snap: snapTargets(new Set([sl.id])) };
+          // orig: the box around the layers; items: each layer's own place and size at the start
+          const ls = scaleLayers(), items = scaleItems().map(l => ({ id: l.id, x: l.x, y: l.y, w: l.canvas.width, h: l.canvas.height }));
+          drag = { kind: 'scale', items, handle: lh, sp: p, moved: false, orig: unionRect(ls), snap: snapTargets(new Set(items.map(o => o.id))) };
           return;
         }
         const hd = artboardSel ? handleAt(p) : null;
@@ -2638,8 +2734,8 @@
     if (drag && e.pointerType === 'mouse' && e.buttons === 0) endDrag();
     if (!drag) {
       if (state.tool === 'pointer') {
-        const sl = scalableLayer(), gh = gapHandleAt(p);
-        const hd = gh ? (gh.run.axis === 'x' ? 'e' : 's') : (sl && layerHandleAt(p, sl)) || (artboardSel ? handleAt(p) : null);
+        const gh = gapHandleAt(p);
+        const hd = gh ? (gh.run.axis === 'x' ? 'e' : 's') : layerHandleAt(p) || (artboardSel ? handleAt(p) : null);
         vc.style.cursor = spaceDown ? 'grab' : hd ? HANDLE_CURSORS[hd] : 'default';
         const h = hd ? null : hitLayer(px.x, px.y), id = h ? h.id : null;
         if (id !== hoverId) { hoverId = id; requestRender(); }
@@ -2674,10 +2770,11 @@
     updateChrome();
     requestRender();
   }
-  /** A scale handle on a layer (Shift: proportions on a side, free at a corner; Alt: from the center), snapping its moving edges. */
+  /** A scale handle on the selected layers' box (Shift: proportions on a side, free at a corner; Alt: from
+   *  the center), snapping its moving edges. Each layer keeps its place in the box, scaled with it. */
   function moveScale(e, p, d) {
-    const l = getLayer(drag.id);
-    if (!l) return;
+    const ls = drag.items.map(o => ({ o, l: getLayer(o.id) })).filter(t => t.l);
+    if (!ls.length) return;
     const o = drag.orig, hd = drag.handle, corner = hd.length === 2;
     const k = e.altKey ? 2 : 1; // Alt: scale from the center
     const dx = ((p.x - drag.sp.x) / view.s) * k, dy = ((p.y - drag.sp.y) / view.s) * k;
@@ -2729,10 +2826,13 @@
     }
     if (!drag.moved && (w !== o.w || h !== o.h)) { dragHistory(); drag.moved = true; }
     if (!drag.moved) return;
-    l.x = Math.round(x);
-    l.y = Math.round(y);
-    l.dw = w;
-    l.dh = h;
+    for (const { o: it, l } of ls) {
+      const r = mapIntoBox(it, o, { x, y, w, h });
+      l.x = r.x;
+      l.y = r.y;
+      l.dw = r.w;
+      l.dh = r.h;
+    }
     updateLayerFields();
     requestRender();
   }
@@ -2917,10 +3017,10 @@
 
   function endDrag() {
     if (!drag) return;
-    // Scaled past the browser's canvas limit: the layer goes back to how it was (like Esc)
+    // Scaled past the browser's canvas limit: the layers go back to how they were (like Esc)
     if (drag.kind === 'scale') {
-      const l = getLayer(drag.id);
-      if (l && l.dw && tooLarge(l.dw, l.dh)) { cancelDrag(); toast('Too large to scale'); return; }
+      const big = drag.items.some(o => { const l = getLayer(o.id); return l && l.dw && tooLarge(l.dw, l.dh); });
+      if (big) { cancelDrag(); toast('Too large to scale'); return; }
     }
     const d = drag;
     drag = null;
@@ -2943,8 +3043,9 @@
       }
     }
     if (d.kind === 'scale') {
-      const l = getLayer(d.id);
-      if (l && l.dw) {
+      for (const o of d.items) {
+        const l = getLayer(o.id);
+        if (!l || !l.dw) continue;
         const { dw, dh } = l;
         delete l.dw;
         delete l.dh;
@@ -3097,7 +3198,7 @@
     }
     const ctrl = e.ctrlKey || e.metaKey, shift = e.shiftKey, alt = e.altKey, code = e.code;
     // On a Mac, Option+letter types a special character (Option+A = "å"), so read the physical key.
-    // Elsewhere Ctrl+Alt is AltGr on many layouts (US-International: Ctrl+Alt+C = "©"): when it
+    // Elsewhere Ctrl+Alt is AltGr on many layouts (US-International: Ctrl+Alt+T = "þ"): when it
     // doesn't give a plain letter, read the physical key too.
     const physical = /^Key[A-Z]$/.test(code) && alt && (IS_MAC || (ctrl && !/^[a-z]$/i.test(e.key)));
     const key = physical ? code.slice(3).toLowerCase() : e.key.toLowerCase();
@@ -3395,8 +3496,6 @@
     'distribute-h': { label: 'Distribute horizontal spacing', key: 'Alt+Shift+H', keyIf: anyLayer, run: () => distributeLayers('h') },
     'distribute-v': { label: 'Distribute vertical spacing', key: 'Alt+Shift+V', keyIf: anyLayer, run: () => distributeLayers('v') },
     // Artboard and view
-    canvasSize: { label: 'Canvas size…', key: 'Ctrl+Alt+C', anyShift: true, run: openCanvasDialog },
-    imageSize: { label: 'Image size…', key: 'Ctrl+Alt+I', anyShift: true, run: openImageDialog },
     trim: { label: 'Trim to content', key: 'Ctrl+Alt+T', anyShift: true, run: trimArtboard },
     fit: { label: 'Fit to layers', key: 'Ctrl+Alt+F', anyShift: true, run: fitArtboard },
     zoomIn: { label: 'Zoom in', key: 'Ctrl+=', anyShift: true, run: () => zoomStep(1) },
@@ -3499,6 +3598,7 @@
       gn.placeholder = run ? 'Mixed' : '';
     }
     if (state.sel) $('#selSize').textContent = `${state.sel.w} × ${state.sel.h}`;
+    fitOptionsBar(); // after everything above has shown or hidden its controls
   }
 
   /* ---------- number fields with Sketch-style math
@@ -3584,62 +3684,6 @@
     updateArtboardFields();
   });
 
-  /* ---------- Image size… (Fireworks-style): scale the artboard and every layer together */
-  const img = { w: 0, h: 0, w0: 0, h0: 0 };
-  function updateImageDialog() {
-    $('#iw').value = img.w;
-    $('#ih').value = img.h;
-    const pw = Math.round((img.w / img.w0) * 100), ph = Math.round((img.h / img.h0) * 100);
-    $('#iPct').textContent = pw === ph ? `${pw}%` : `${pw}% × ${ph}%`;
-  }
-  function setImageField(field, v) {
-    v = clamp(Math.round(v), 1, 16000);
-    img[field] = v;
-    if ($('#iLock').checked) {
-      if (field === 'w') img.h = clamp(Math.round((v * img.h0) / img.w0), 1, 16000);
-      else img.w = clamp(Math.round((v * img.w0) / img.h0), 1, 16000);
-    }
-    updateImageDialog();
-  }
-  function openImageDialog() {
-    const A = state.artboard;
-    img.w = img.w0 = A.w;
-    img.h = img.h0 = A.h;
-    updateImageDialog();
-    $('#dlgImage').returnValue = '';
-    $('#dlgImage').showModal();
-    $('#iw').select();
-  }
-  numField($('#iw'), () => img.w, v => setImageField('w', v));
-  numField($('#ih'), () => img.h, v => setImageField('h', v));
-  $('#iLock').addEventListener('change', () => { if ($('#iLock').checked) setImageField('w', img.w); });
-  function scaleImage(w, h) {
-    const A = state.artboard;
-    if (w === A.w && h === A.h) return;
-    // (a layer larger than the artboard can pass the canvas limit when the artboard is scaled)
-    if (state.layers.some(l => tooLarge(l.canvas.width * w / A.w, l.canvas.height * h / A.h))) { toast('Too large to scale'); return; }
-    pushHistory();
-    const sx = w / A.w, sy = h / A.h;
-    for (const l of state.layers) {
-      // positions and sizes scale together; pixels come from the original (non-destructive)
-      resizeLayer(l, l.x * sx, l.y * sy, l.canvas.width * sx, l.canvas.height * sy);
-    }
-    state.sel = null;
-    if (A.origin) A.origin = { x: A.origin.x * sx, y: A.origin.y * sy, sx: A.origin.sx * sx, sy: A.origin.sy * sy };
-    A.w = w;
-    A.h = h;
-    changed();
-    toast(`Image size ${w} × ${h}`);
-  }
-  $('#dlgImage form').addEventListener('submit', e => {
-    if (!e.submitter || e.submitter.value !== 'ok') return;
-    // Pick up a value typed but not yet committed (Enter submits before the field's change event).
-    for (const f of ['w', 'h']) {
-      const v = evalExpr($('#i' + f).value, img[f]);
-      if (!Number.isNaN(v) && Math.round(v) !== img[f]) setImageField(f, v);
-    }
-    scaleImage(img.w, img.h);
-  });
   $('#abTransparent').addEventListener('change', e => {
     pushHistory();
     state.artboard.bg = e.target.checked ? null : $('#abBg').value;
@@ -3667,19 +3711,25 @@
   /* ---------- X / Y / W / H fields for the selected layer */
   function updateLayerFields() {
     updateArtboardFields();
-    const l = scalableLayer(), box = $('#layerProps');
-    box.classList.toggle('show', !!l);
-    if (!l) return;
-    const r = dispRect(l), base = l.src || l.canvas;
+    // One layer: its own place and size. Several: the box around them, as in Figma.
+    const ls = scaleLayers(), l = ls.length === 1 ? ls[0] : null, box = $('#layerProps');
+    box.classList.toggle('show', !!ls.length);
+    if (!ls.length) return;
+    const r = unionRect(ls);
     const set = (id, v) => { const el = $(id); if (document.activeElement !== el) el.value = v; };
     set('#lx', r.x); set('#ly', r.y); set('#lw', r.w); set('#lh', r.h);
-    $('#lscale').textContent = scalePct(r.w, base.width, r.h, base.height);
-    $('#btnOrig').disabled = !isScaled(l) && !hostResizable(l) && !l.dw;
+    if (l) { const base = l.src || l.canvas; $('#lscale').textContent = scalePct(r.w, base.width, r.h, base.height); }
+    else $('#lscale').textContent = ''; // (no original size for a group to compare with)
+    const all = state.layers.filter(x => state.selected.has(x.id));
+    $('#btnOrig').disabled = !all.some(x => isScaled(x) || hostResizable(x) || x.dw);
     $('#lockRatio').classList.toggle('on', state.opts.lockRatio !== false);
     $('#lockRatio').setAttribute('aria-pressed', String(state.opts.lockRatio !== false));
   }
   function applyLayerField(field, v) {
-    const l = scalableLayer();
+    const ls = scaleLayers();
+    // (one visible layer with hidden ones selected too: they all follow, as with the handles)
+    if (scaleItems().length > 1) { applyGroupField(field, v, ls); return; }
+    const l = ls[0];
     if (!l) return;
     const w0 = l.canvas.width, h0 = l.canvas.height, base = l.src || l.canvas, lock = state.opts.lockRatio !== false;
     if (field === 'x' || field === 'y') {
@@ -3699,8 +3749,32 @@
     }
     changed();
   }
+  /** X, Y, W, H typed for several layers: the box around them moves or scales, each layer keeping its
+   *  place in it (the same mapping as the handles). The link button keeps the box's proportions. */
+  function applyGroupField(field, v, ls) {
+    const o = unionRect(ls), all = scaleItems(), lock = state.opts.lockRatio !== false;
+    if (field === 'x' || field === 'y') {
+      const d = v - o[field];
+      if (!d) return;
+      pushHistory();
+      for (const l of all) l[field] += d;
+      changed();
+      return;
+    }
+    let w = field === 'w' ? Math.max(1, v) : o.w, h = field === 'h' ? Math.max(1, v) : o.h;
+    if (lock) {
+      if (field === 'w') h = Math.max(1, Math.round((w * o.h) / o.w));
+      else w = Math.max(1, Math.round((h * o.w) / o.h));
+    }
+    if (w === o.w && h === o.h) { updateLayerFields(); return; }
+    const to = all.map(l => ({ l, r: mapIntoBox({ x: l.x, y: l.y, w: l.canvas.width, h: l.canvas.height }, o, { x: o.x, y: o.y, w, h }) }));
+    if (to.some(t => tooLarge(t.r.w, t.r.h))) { toast('Too large to scale'); updateLayerFields(); return; }
+    pushHistory();
+    for (const { l, r } of to) resizeLayer(l, r.x, r.y, r.w, r.h);
+    changed();
+  }
   for (const f of ['x', 'y', 'w', 'h']) {
-    numField($('#l' + f), () => { const l = scalableLayer(); return l ? dispRect(l)[f] : 0; }, v => applyLayerField(f, v));
+    numField($('#l' + f), () => { const ls = scaleLayers(); return ls.length ? unionRect(ls)[f] : 0; }, v => applyLayerField(f, v));
   }
   $('#lockRatio').addEventListener('click', () => {
     state.opts.lockRatio = state.opts.lockRatio === false;
@@ -4067,6 +4141,16 @@
     const keys = { undo: ['z', false], redo: ['z', true], selectAll: ['a', false] }[cmd];
     if (keys) document.body.dispatchEvent(new KeyboardEvent('keydown', { key: keys[0], code: 'Key' + keys[0].toUpperCase(), metaKey: true, shiftKey: keys[1], bubbles: true, cancelable: true }));
   });
+  // Mac app: the window buttons sit in the page (theme.js sets the first look before paint).
+  // A change of look or full screen changes the space above the canvas, so the view is resized.
+  if (Native && Native.onTitleBar) {
+    const relayout = () => window.dispatchEvent(new Event('resize'));
+    Native.onTitleBar(style => { document.documentElement.dataset.titlebar = style; relayout(); });
+    // Only macOS's own report says full screen. It comes once the animation ends, a moment late, but guessing from
+    // the window's size was wrong: a window bigger than a second, smaller display read as full screen after a move,
+    // and on a Mac with a notch a full screen window is shorter than the screen.
+    Native.onFullScreen(on => { document.documentElement.classList.toggle('fullscreen', on); relayout(); });
+  }
   for (const type of ['copy', 'cut']) {
     document.addEventListener(type, e => {
       if (isTyping(e.target) || document.querySelector('dialog[open]')) return; // normal text copy
@@ -4093,5 +4177,5 @@
   window.addEventListener('error', onUncaught);
   window.addEventListener('unhandledrejection', onUncaught);
 
-  window.Cutout = { state, view, render, exportDocument, artboardBlob, sampleColor, forOutput, setOutSpace, useSpace, viewSpace: () => spaceOf(vg.canvas), applyTheme, openImageDocument, openLayersDocument, toast, autoScrolling: () => !!auto, fitted: () => !!viewFit, undo, redo, addImageLayer, makeCanvas, ctx2d, changed, setTool, historyBytes, compactHistory, isDirty: () => dirty, undoDepth: () => undoStack.length, shrinkToContent, dragOutPrepared: () => (dragOut ? dragOut.canvas : null), commands: CMDS };
+  window.Cutout = { state, view, render, exportDocument, artboardBlob, sampleColor, forOutput, setOutSpace, useSpace, viewSpace: () => spaceOf(vg.canvas), applyTheme, openImageDocument, openLayersDocument, toast, autoScrolling: () => !!auto, autoScrollSpeed: (clientX, clientY) => autoScrollSpeed({ clientX, clientY }), fitted: () => !!viewFit, undo, redo, addImageLayer, makeCanvas, ctx2d, changed, setTool, historyBytes, compactHistory, isDirty: () => dirty, undoDepth: () => undoStack.length, shrinkToContent, dragOutPrepared: () => (dragOut ? dragOut.canvas : null), commands: CMDS };
 })();
